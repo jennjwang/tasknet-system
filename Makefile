@@ -1,31 +1,29 @@
-# TaskNet System — the pipeline. The tests need neither the data package nor any keys (make test: the Node suite).
+# TaskNet System — the pipeline. The tests need neither the data package nor any keys.
 #
-#   make setup       submodule + venv with aggregate (aggregate/) and the tasknet package + npm workspace install
+#   make setup       venv with the tasknet package (source in aggregate/) + npm workspace install
 #   make test        the Node test suite of interviewer/
 #   make onet        download the O*NET reference files into data/onet/ (CC BY 4.0, not stored here)
 #   make process OCC=<slug>   process one occupation's sessions (ingest -> normalize -> dedup)
-#   make list OCC=<slug>      build the task list for one occupation (LLM calls; aggregate/aggregate/aggregation/chain.py)
-#   make audit OCC=<slug>     check no session task was lost in processing (no API calls)
+#   make list OCC=<slug>   build the task list for one occupation (LLM calls; see aggregate/aggregation/chain.py)
 
 VENV ?= .venv
 PY   ?= $(CURDIR)/$(VENV)/bin/python
 OCC  ?= accountants-and-auditors
-# PYTHONPATH as a fallback for interpreters that skip editable-install .pth files
-export PYTHONPATH := $(CURDIR):$(CURDIR)/aggregate
+# No prompt-cache warm-up calls (aggregate/engine.py); set PREWARM=1 to turn them back on.
+export PREWARM ?= 0
 
-.PHONY: setup test onet process list audit
+.PHONY: setup test onet process list
 
 setup:
-	git submodule update --init
 	test -d $(VENV) || python3 -m venv $(VENV)
-	$(PY) -m pip install -q -e ./aggregate -e .
+	$(PY) -m pip install -q -e .
 	npm install --no-audit --no-fund
 
 test:
 	npm test
 
 onet:
-	$(PY) -m tasknet.cli onet
+	$(PY) aggregate/fetch_onet.py
 
 # Reads $DATA_DIR/interviews/$(OCC)/. Deterministic apart from its LLM rewrites, which are cached under cache/.
 process:
@@ -33,6 +31,3 @@ process:
 
 list:
 	$(PY) -m tasknet.cli build $(OCC)
-
-audit:
-	$(PY) -m tasknet.cli audit $(OCC)

@@ -22,10 +22,7 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parents[3]
 VALIDATION = _REPO / os.environ["VALIDATION_DIR"] if os.environ.get("VALIDATION_DIR") else _REPO / "validation" / "tools"
 INPUTS = VALIDATION / "inputs"
-from tasknet.onet import occupation_meta  # noqa: E402  — needs `pip install -e .` (make setup)
-from tasknet.paths import workspace  # noqa: E402
-
-REPO = workspace()
+from tasknet.lib import REPO_ROOT as REPO, occupation_meta  # noqa: E402  — needs `pip install -e .`
 
 CORE_FILE = "final.json"
 
