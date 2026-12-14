@@ -44,13 +44,86 @@ DATA = Path(os.environ.get(
     "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/rebuild/eval/task_pair_classifier"))
 sys.path.insert(0, str(DATA))
 
+# The hierarchy stage uses only the local copies below, so edits to the shared
+# helper modules in DATA cannot change it. The flat stage imports shared helpers
+# lazily and is skipped when fullcov_1214/flat_stable.json already exists.
+TEMPLATE = DATA.parents[1] / "tn_cluster_template_sdev.txt"
 
-from run_full_tasknet_neighborhoods import WORKER  # noqa: E402
-from run_global_tasknet_470 import parse_global_response  # noqa: E402
-from run_scaled_recursive_regroup import (apply_pass, build_cases, candidates_for,  # noqa: E402
-                                          source_signature)
-from run_scaled_regroup_pass import parse_response  # noqa: E402
-from run_tasknet_repeated_heading_pilot import TEMPLATE  # noqa: E402
+# Copy of run_full_tasknet_neighborhoods.WORKER (2026-12-14).
+WORKER = """
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import sys
+from openai import OpenAI
+
+config = json.load(sys.stdin)
+client = OpenAI(api_key=config["key"], base_url=config["url"], max_retries=0, timeout=90)
+
+def run(job):
+    record = {"id": job["id"]}
+    try:
+        response = client.chat.completions.create(
+            model="gpt-6-luna", messages=[{"role": "user", "content": job["prompt"]}],
+            max_completion_tokens=config.get("max_completion_tokens", 2000), reasoning_effort="low",
+        )
+        record["content"] = response.choices[0].message.content
+        record["finish_reason"] = response.choices[0].finish_reason
+        if response.usage:
+            record["usage"] = response.usage.model_dump()
+    except Exception as exc:
+        record["error"] = type(exc).__name__
+    return record
+
+with ThreadPoolExecutor(max_workers=config.get("workers", 12)) as pool:
+    for future in as_completed([pool.submit(run, job) for job in config["jobs"]]):
+        print(json.dumps(future.result(), ensure_ascii=False), flush=True)
+"""
+
+
+def source_signature(rows):
+    """Copy of run_scaled_recursive_regroup.source_signature."""
+    statements, occurrences = Counter(), Counter()
+    for row in rows:
+        for item in row["statements"]:
+            statements[item["statement"]] += 1
+            for source in item["sources"]:
+                occurrences.update(tuple(value) for value in source["occurrences"])
+    return statements, occurrences
+
+
+def parse_global_response(content, rows):
+    """Copy of run_global_tasknet_470.parse_global_response (first-listed-cluster priority)."""
+    claimed, groups = set(), []
+    overlap_occurrences = 0
+    for line in (content or "").splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"(.+?)\s*::\s*(\d+(?:\s*,\s*\d+)*)", line.strip())
+        if not match:
+            raise ValueError("Unexpected TaskNet output line")
+        heading = match.group(1).strip()
+        raw_ids = [int(value.strip()) for value in match.group(2).split(",")]
+        if any(value < 1 or value > len(rows) for value in raw_ids):
+            raise ValueError("TaskNet output included an unknown input ID")
+        available = []
+        for value in raw_ids:
+            if value in claimed or value in available:
+                overlap_occurrences += 1
+            else:
+                available.append(value)
+        if len(available) >= 2:
+            groups.append({"heading": heading, "members": available})
+            claimed.update(available)
+        else:
+            for value in available:
+                groups.append({"heading": rows[value - 1]["heading"], "members": [value]})
+                claimed.add(value)
+    groups.extend({"heading": row["heading"], "members": [i]}
+                  for i, row in enumerate(rows, 1) if i not in claimed)
+    if sorted(value for group in groups for value in group["members"]) != list(range(1, len(rows) + 1)):
+        raise ValueError("Unable to partition all global TaskNet input IDs")
+    return groups, overlap_occurrences
+
 
 OUT = DATA / "fullcov_1214"
 CAP = 5.00
@@ -83,7 +156,7 @@ def read_events(path):
 def ledger():
     """Recorded usage where present, else the full reservation, across all journals."""
     total = 0.0
-    for path in OUT.glob("*_journal.jsonl"):
+    for path in OUT.rglob("*_journal.jsonl"):
         events = read_events(path)
         responses = {e["id"]: e for e in events if "reserve" not in e}
         reserves = {e["id"]: e["reserve"] for e in events if "reserve" in e}  # one charge per call ID
@@ -179,6 +252,8 @@ def check(rows, expected, where):
 
 # ---------------------------------------------------------------- stage 2
 def flat_stage(rows, expected):
+    from run_scaled_recursive_regroup import apply_pass, build_cases, candidates_for
+    from run_scaled_regroup_pass import parse_response
     log = []
     for rnd in range(1, MAX_FLAT_ROUNDS + 1):
         candidates = candidates_for(rows)
@@ -392,8 +467,15 @@ def main():
     start = {"stage1_rows": len(rows), "added_tree_nodes": added,
              "occurrences": sum(expected.values()), "postings": postings_all}
     print(json.dumps(start), flush=True)
-    rows, flat_log = flat_stage(rows, expected)
-    write(OUT / "flat_stable.json", {"summary": flat_log, "rows": rows})
+    saved = OUT / "flat_stable.json"
+    if saved.exists():
+        flat = json.loads(saved.read_text())
+        rows, flat_log = flat["rows"], flat["summary"]
+        check(rows, expected, "saved flat_stable.json")
+        print(json.dumps({"flat": "loaded saved flat_stable.json", "rows": len(rows)}), flush=True)
+    else:
+        rows, flat_log = flat_stage(rows, expected)
+        write(saved, {"summary": flat_log, "rows": rows})
     roots = [{**r, "root_id": r["row_id"]} for r in rows]
     hier_log, all_events = [], []
     for rnd in range(1, MAX_HIER_ROUNDS + 1):
