@@ -254,7 +254,10 @@ def hier_round(rnd, roots, expected):
             try:
                 if r.get("error") or r.get("finish_reason") not in {None, "stop"}:
                     raise ValueError("incomplete")
-                groups, overlaps = parse_global_response(r["content"], [roots[k] for k in indexes])
+                # Drop "Omit..." lines listing left-out IDs; omitted roots stay roots anyway.
+                content = "\n".join(line for line in r["content"].splitlines()
+                                     if not line.strip().lower().startswith("omit"))
+                groups, overlaps = parse_global_response(content, [roots[k] for k in indexes])
                 return [{"heading": g["heading"], "members": [indexes[i - 1] for i in g["members"]]}
                         for g in groups], overlaps
             except (ValueError, KeyError, TypeError):
@@ -277,10 +280,13 @@ def hier_round(rnd, roots, expected):
         prompt = prompt_for(g["members"])
         key = hashlib.sha256(prompt.encode()).hexdigest()[:16]
         template_jobs.append({"id": f"r{rnd}c{gi}:{key}:1", "prompt": prompt})
-    call(journal, template_jobs, 2000)
+    # Output limit scales with group size (a 424-member group needs far more than 2,000 tokens).
+    confirm_tokens = min(32000, 2000 + 12 * max((len(g["members"]) for g in proposals), default=0))
+    if template_jobs:
+        call(journal, template_jobs, confirm_tokens)
     confirm_log, accepted = [], []
     for gi, g in enumerate(proposals, 1):
-        sub, _ = ask(f"c{gi}", g["members"], 2000, 2)
+        sub, _ = ask(f"c{gi}", g["members"], confirm_tokens, 2)
         if sub is None:
             confirm_log.append({"proposed": g["heading"], "outcome": "confirm_failed_dropped"})
             continue
