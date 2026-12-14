@@ -24,6 +24,12 @@ Fixes over the earlier run:
 5. Big-group check: an accepted group with more than 40 members is sent alone
    again (up to 3 levels) and only what that call regroups is kept, so one
    broad round-1 bucket cannot become a 300-child parent in a single step.
+6. Stopping: the hierarchy stops at a zero-change round, or once a round removes
+   fewer than 5 roots (late rounds only attach single stragglers), or at 20 rounds.
+7. Wrapper tidy-up (no API calls): after the run, a parent whose child has the same
+   heading or >=90% of its statements is collapsed into one node keeping the
+   parent's heading. Written to tree_compact.json; tree.json keeps the raw tree.
+   ``python run_fullcov_pipeline.py --compact-only`` redoes this on a saved tree.
 
 API: live template ``tn_cluster_template_sdev.txt`` via the existing WORKER over
 the skampere1 SSH control socket, 64 workers, every request journaled and fsynced
@@ -135,6 +141,8 @@ BIG_GROUP = 40
 BIG_GROUP_LEVELS = 3
 MAX_FLAT_ROUNDS = 20
 MAX_HIER_ROUNDS = 20
+MIN_ROUND_CHANGE = 5  # stop once a round removes fewer than this many roots
+WRAPPER_SHARE = 0.90
 SOCKET = Path.home() / ".ssh/cm-jwang400@skampere1.stanford.edu:22"
 
 
@@ -388,8 +396,14 @@ def hier_round(rnd, roots, expected):
         if not big:
             break
         accepted = [(m, h) for m, h in accepted if len(m) <= BIG_GROUP]
+        tokens = min(32000, 2000 + 12 * max(len(m) for m, _ in big))
+        batch = []
+        for bi, (members, _) in enumerate(big, 1):
+            prompt = prompt_for(members)
+            batch.append({"id": f"r{rnd}big{level}.{bi}:{hashlib.sha256(prompt.encode()).hexdigest()[:16]}:1",
+                          "prompt": prompt})
+        call(journal, batch, tokens)  # all rechecks at this level in parallel
         for bi, (members, heading) in enumerate(big, 1):
-            tokens = min(32000, 2000 + 12 * len(members))
             sub, _ = ask(f"big{level}.{bi}", members, tokens, 2)
             kept = [s for s in (sub or []) if len(s["members"]) > 1]
             if len(kept) == 1 and set(kept[0]["members"]) == set(members):
@@ -437,6 +451,45 @@ def hier_round(rnd, roots, expected):
     write(OUT / f"hier{rnd}.json", {"summary": summary, "events": events, "proposed": proposals,
                                      "confirmations": confirm_log, "roots": new_roots})
     return summary, events, new_roots
+
+
+def compact_wrappers(node):
+    """Remove redundant layers after the run; no API calls, groupings unchanged.
+
+    A parent is redundant when one of its children is itself a parent and either
+    has the same heading or holds >= WRAPPER_SHARE of the parent's statements.
+    That child's children and the parent's other children are joined under one
+    node, which keeps the parent's (broader, TaskNet-given) heading. Repeats until
+    no redundant layer is left at that node; works bottom-up.
+    """
+    if not node.get("children"):
+        return node, 0
+    removed = 0
+    kids = []
+    for child in node["children"]:
+        child, n = compact_wrappers(child)
+        removed += n
+        kids.append(child)
+    node = {**node, "children": kids}
+    while True:
+        total = len(node["statements"])
+        dominant = next((c for c in node["children"] if c.get("children") and (
+            norm(c["heading"]) == norm(node["heading"]) or len(c["statements"]) >= WRAPPER_SHARE * total)), None)
+        if dominant is None:
+            return node, removed
+        others = [c for c in node["children"] if c is not dominant]
+        node = {**node, "children": dominant["children"] + others}
+        removed += 1
+
+
+def compact_tree(roots, expected):
+    out, removed = [], 0
+    for r in roots:
+        r, n = compact_wrappers(r)
+        out.append(r)
+        removed += n
+    check(out, expected, "wrapper compaction")
+    return out, removed
 
 
 def tree_stats(tree):
@@ -512,15 +565,38 @@ def main():
         print(json.dumps({"hier": summary, "ledger": round(ledger(), 4)}), flush=True)
         (OUT / "ROUNDS.md").write_text(rounds_markdown(hier_log, all_events))
         if not events:
+            stop = "zero_change_round"
             break
+        if summary["input_roots"] - summary["output_roots"] < MIN_ROUND_CHANGE:
+            stop = f"round_removed_fewer_than_{MIN_ROUND_CHANGE}_roots"
+            break
+    else:
+        stop = "max_rounds"
     final = {"source": "tree_root_prompt_confirmed_200.json", **start,
              "occurrences_validated_every_round": True,
              "flat_rounds": flat_log, "hierarchy_rounds": hier_log,
-             "stopped_on_zero_change_round": not all_events[-1],
+             "stop_reason": stop,
              "tree_stats": tree_stats(roots), "ledger_cost": round(ledger(), 6)}
     write(OUT / "tree.json", {"summary": final, "tree": {"heading": "Software Developers", "children": roots}})
     print(json.dumps(final), flush=True)
+    write_compact(roots, expected, final)
+
+
+def write_compact(roots, expected, final):
+    compact, removed = compact_tree(roots, expected)
+    summary = {**final, "wrapper_layers_removed": removed, "tree_stats_raw": final["tree_stats"],
+               "tree_stats": tree_stats(compact)}
+    write(OUT / "tree_compact.json", {"summary": summary,
+                                      "tree": {"heading": "Software Developers", "children": compact}})
+    print(json.dumps({"compact": summary["tree_stats"], "wrapper_layers_removed": removed}), flush=True)
+
+
+def compact_only():
+    """Compact an existing tree.json without any API calls."""
+    _, _, expected = initial_rows()
+    saved = json.loads((OUT / "tree.json").read_text())
+    write_compact(saved["tree"]["children"], expected, saved["summary"])
 
 
 if __name__ == "__main__":
-    main()
+    compact_only() if "--compact-only" in sys.argv else main()
