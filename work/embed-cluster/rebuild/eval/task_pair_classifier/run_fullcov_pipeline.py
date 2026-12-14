@@ -17,10 +17,13 @@ Fixes over the earlier run:
    stay roots. On the saved 114-root round 1, confirmation raised the share of
    merged pairs that recur in held-out repeat calls from 0.35-0.39 to 0.42-0.53
    (2-of-3 consensus: 0.47) at roughly 2x a single call's cost, not 3x.
-4. Wrapper collapse: when a consensus group is one existing parent plus other
-   roots, and that parent holds >=80% of the group's statements or already has
-   the group's heading, the other roots join that parent as children instead of
-   creating a new level.
+4. Fold-in: when an accepted group is exactly one existing parent plus leaf
+   roots (no children), the leaves join that parent, which keeps its heading.
+   Two or more parents always get a new parent above them, side by side. (The
+   earlier 80%-share rule let one root swallow whole parents; see attempt 2.)
+5. Big-group check: an accepted group with more than 40 members is sent alone
+   again (up to 3 levels) and only what that call regroups is kept, so one
+   broad round-1 bucket cannot become a 300-child parent in a single step.
 
 API: live template ``tn_cluster_template_sdev.txt`` via the existing WORKER over
 the skampere1 SSH control socket, 64 workers, every request journaled and fsynced
@@ -128,7 +131,8 @@ def parse_global_response(content, rows):
 OUT = DATA / "fullcov_1214"
 CAP = 5.00
 WORKERS = 64
-DOMINANT_SHARE = 0.80
+BIG_GROUP = 40
+BIG_GROUP_LEVELS = 3
 MAX_FLAT_ROUNDS = 20
 MAX_HIER_ROUNDS = 20
 SOCKET = Path.home() / ".ssh/cm-jwang400@skampere1.stanford.edu:22"
@@ -376,6 +380,26 @@ def hier_round(rnd, roots, expected):
                                 "released": len(g["members"]) - sum(len(s["members"]) for s in kept)})
         else:
             confirm_log.append({"proposed": g["heading"], "outcome": "rejected"})
+    # Big-group check: a group over BIG_GROUP members is sent alone again and only
+    # what that call regroups is kept (up to BIG_GROUP_LEVELS times).
+    rechecks = []
+    for level in range(1, BIG_GROUP_LEVELS + 1):
+        big = [(m, h) for m, h in accepted if len(m) > BIG_GROUP]
+        if not big:
+            break
+        accepted = [(m, h) for m, h in accepted if len(m) <= BIG_GROUP]
+        for bi, (members, heading) in enumerate(big, 1):
+            tokens = min(32000, 2000 + 12 * len(members))
+            sub, _ = ask(f"big{level}.{bi}", members, tokens, 2)
+            kept = [s for s in (sub or []) if len(s["members"]) > 1]
+            if len(kept) == 1 and set(kept[0]["members"]) == set(members):
+                accepted.append((members, heading))
+                rechecks.append({"heading": heading, "size": len(members), "outcome": "kept_whole"})
+                continue
+            accepted.extend((s["members"], s["heading"]) for s in kept)
+            rechecks.append({"heading": heading, "size": len(members),
+                             "outcome": "failed_dropped" if sub is None else "split",
+                             "kept_sizes": sorted((len(s["members"]) for s in kept), reverse=True)})
     grouped = {i for members, _ in accepted for i in members}
     clusters = accepted + [([i], None) for i in range(n) if i not in grouped]
 
@@ -385,16 +409,15 @@ def hier_round(rnd, roots, expected):
             new_roots.append(roots[members[0]])
             continue
         group = [roots[i] for i in members]
-        total = sum(len(r["statements"]) for r in group)
-        host = None
-        for r in sorted(group, key=lambda r: -len(r["statements"])):
-            if r.get("children") and (len(r["statements"]) >= DOMINANT_SHARE * total
-                                      or norm(r["heading"]) == norm(heading)):
-                host = r
-                break
+        # Fold-in: exactly one member is a parent and every other member is a leaf.
+        # The leaves join that parent, which keeps its own heading. Two or more
+        # parents always get a new parent above them, side by side.
+        parents = [r for r in group if r.get("children")]
+        host = parents[0] if len(parents) == 1 else None
         if host is not None:
             others = [r for r in group if r is not host]
-            node = {**host, "heading": heading, "children": host["children"] + others,
+            heading = host["heading"]
+            node = {**host, "children": host["children"] + others,
                     "statements": host["statements"] + [it for r in others for it in r["statements"]]}
             events.append({"type": "absorbed", "heading": heading, "host_was": host["heading"],
                            "added": [r["heading"] for r in others]})
@@ -409,7 +432,8 @@ def hier_round(rnd, roots, expected):
                "new_parents": sum(e["type"] == "new_parent" for e in events),
                "absorbed_into_existing": sum(e["type"] == "absorbed" for e in events),
                "main_overlaps_resolved": overlaps, "proposed_groups": len(proposals),
-               "confirm_outcomes": dict(Counter(c["outcome"] for c in confirm_log))}
+               "confirm_outcomes": dict(Counter(c["outcome"] for c in confirm_log)),
+               "big_group_rechecks": rechecks}
     write(OUT / f"hier{rnd}.json", {"summary": summary, "events": events, "proposed": proposals,
                                      "confirmations": confirm_log, "roots": new_roots})
     return summary, events, new_roots
@@ -447,6 +471,9 @@ def rounds_markdown(hier_log, all_events):
         md += [f"## Round {s['round']}: {s['input_roots']} roots → {s['output_roots']}", "",
                f"Proposed {s['proposed_groups']} groups; confirmation outcomes: "
                f"{s['confirm_outcomes']}.", ""]
+        for rc in s.get("big_group_rechecks", []):
+            md += [f"Big-group check: \"{rc['heading']}\" ({rc['size']} members) → {rc['outcome']}"
+                   + (f", kept sizes {rc['kept_sizes']}" if rc.get("kept_sizes") else ""), ""]
         if not events:
             md += ["No consensus groups; stopped.", ""]
         for e in events:
