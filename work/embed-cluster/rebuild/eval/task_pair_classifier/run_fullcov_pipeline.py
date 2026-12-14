@@ -42,6 +42,8 @@ import json
 import os
 from pathlib import Path
 import random
+
+import numpy as np
 import re
 import shlex
 import subprocess
@@ -135,7 +137,7 @@ def parse_global_response(content, rows):
 
 
 OUT = DATA / "fullcov_1214"
-CAP = 5.00
+CAP = 8.00  # raised from $5 on 2026-12-14 for fixes 1, 2 (owner: "try all of them now")
 WORKERS = 64
 BIG_GROUP = 40
 BIG_GROUP_LEVELS = 3
@@ -315,6 +317,88 @@ def flat_stage(rows, expected):
     return rows, log
 
 
+# ---------------------------------------------------------------- stage 2b: pair pass
+MAX_PAIR_ROUNDS = 10
+STAR_SIZE = 8
+
+
+def pair_stage(rows, expected):
+    """Offer every row to each cross-lineage neighbour >= THRESHOLD it has not yet been shown with.
+
+    The complete-linkage stage puts each row in exactly one neighbourhood per round, so a row whose
+    neighbourhood is always rejected never meets its other close matches (e.g. "Coach engineers", cosine 0.845
+    to "Coach and mentor software engineering staff", was never shown with it). Here each round builds
+    non-overlapping "star" neighbourhoods (a row plus up to STAR_SIZE-1 untried neighbours) and records every
+    pair shown together; later rounds use the remaining untried pairs. Same live TaskNet prompt, same lineage
+    rule. Stops when no untried pair is left or after MAX_PAIR_ROUNDS.
+    """
+    from run_scaled_recursive_regroup import THRESHOLD, apply_pass, build_cases, candidates_for, embed_rows
+    from run_scaled_regroup_pass import parse_response
+    tried = set()
+    for c in candidates_for(rows):          # the last complete-linkage round already showed these together
+        ids = [m["row_id"] for m in c["members"]]
+        tried |= {frozenset((a, b)) for k, a in enumerate(ids) for b in ids[k + 1:]}
+    log = []
+    for rnd in range(1, MAX_PAIR_ROUNDS + 1):
+        vectors = embed_rows(rows)
+        sim = vectors @ vectors.T
+        lineage = [set(r["lineage"]) for r in rows]
+        nbrs = {i: [] for i in range(len(rows))}
+        for i, j in zip(*np.where(np.triu(sim >= THRESHOLD, 1))):
+            if lineage[i] & lineage[j] or frozenset((rows[i]["row_id"], rows[j]["row_id"])) in tried:
+                continue
+            nbrs[i].append(j)
+            nbrs[j].append(i)
+        untried = sum(len(v) for v in nbrs.values()) // 2
+        if not untried:
+            log.append({"round": rnd, "untried_pairs": 0, "stars": 0, "merges": 0, "rows_after": len(rows)})
+            print(json.dumps({"pair": log[-1]}), flush=True)
+            break
+        used, stars = set(), []
+        for i in sorted(nbrs, key=lambda k: -len(nbrs[k])):
+            if i in used or not nbrs[i]:
+                continue
+            free = sorted((j for j in nbrs[i] if j not in used), key=lambda j: -sim[i, j])[:STAR_SIZE - 1]
+            if not free:
+                continue
+            stars.append([i] + free)
+            used |= {i, *free}
+        candidates = [{"id": k, "members": [rows[x] for x in star]} for k, star in enumerate(stars, 1)]
+        for star in stars:
+            ids = [rows[x]["row_id"] for x in star]
+            tried |= {frozenset((a, b)) for k, a in enumerate(ids) for b in ids[k + 1:]}
+        cases = build_cases(candidates)
+        journal = OUT / f"pair{rnd}_journal.jsonl"
+        results = {}
+        for attempt in (1, 2):
+            jobs = [{"id": f"{key}:{attempt}", "case": key,
+                     "prompt": case["prompt"] + ("" if attempt == 1 else
+                               "\nCheck the output: use only numbered input IDs, each at most once.")}
+                    for key, case in cases.items() if key not in results]
+            if not jobs:
+                break
+            responses = call(journal, [{"id": j["id"], "prompt": j["prompt"]} for j in jobs], 2000)
+            for j in jobs:
+                r = responses.get(j["id"], {})
+                try:
+                    if r.get("error") or r.get("content") is None:
+                        raise ValueError("no content")
+                    results[j["case"]] = parse_response(r["content"], cases[j["case"]]["statements"])
+                except ValueError:
+                    pass
+        out = [{"neighborhood": case["neighborhood"],
+                "groups": results.get(key) or [{"heading": m["heading"], "members": [i]}
+                                               for i, m in enumerate(case["members"], 1)]}
+               for key, case in cases.items()]
+        rows, merges = apply_pass(rows, candidates, out, 200 + rnd)
+        check(rows, expected, f"pair round {rnd}")
+        log.append({"round": rnd, "untried_pairs": untried, "stars": len(stars), "merges": merges,
+                    "unresolved_kept_unchanged": len(cases) - len(results), "rows_after": len(rows)})
+        write(OUT / f"pair{rnd}.json", {"summary": log[-1], "rows": rows})
+        print(json.dumps({"pair": log[-1], "ledger": round(ledger(), 4)}), flush=True)
+    return rows, log
+
+
 # ---------------------------------------------------------------- stage 3
 def postings(row):
     return len({tuple(o[:2]) for it in row["statements"] for s in it["sources"] for o in s["occurrences"]})
@@ -453,6 +537,89 @@ def hier_round(rnd, roots, expected):
     return summary, events, new_roots
 
 
+# ---------------------------------------------------------------- leftover placement
+REPO = Path(__file__).resolve().parents[5]           # tasknet-system checkout holding aggregate/
+MIN_WORKERS = 2                                      # TaskNet's publishing floor (aggregate/aggregation/cluster.py)
+
+
+def load_tasknet_prompt(name):
+    """TaskNet's load_prompt: expand {{include:x}} from aggregate/prompts recursively."""
+    root = REPO / "aggregate" / "prompts"
+    def find(nm):
+        return next(root.rglob(f"{nm}.txt"))
+    def expand(nm, seen=()):
+        text = find(nm).read_text()
+        return re.sub(r"\{\{include:([\w/]+)\}\}", lambda m: expand(m.group(1), seen + (nm,)), text)
+    return expand(name)
+
+
+def place_leftovers(roots, expected, tag):
+    """TaskNet's disposer (aggregate/aggregation/coverage.py + dispose.txt) on the hierarchy's leftovers.
+
+    Published tasks: top-level groups with sub-groups and >= MIN_WORKERS postings. Pool: top-level groups the
+    hierarchy never grouped. Each pool item is judged alone against the numbered task list (pool wording:
+    "filed under no task at all"); FILE needs two independent draws agreeing on the same task, as in the
+    original. Filed items join that task as children; the rest stay in the tree, flagged pool=True with their
+    verdict, and are not counted as published groups.
+    """
+    from string import Template
+    published = [i for i, r in enumerate(roots) if r.get("children") and postings(r) >= MIN_WORKERS]
+    pool = [i for i, r in enumerate(roots) if not r.get("children")]
+    tasks = "\n".join(f"{n}. {roots[i]['heading']}" for n, i in enumerate(published, 1))
+    template = Template(load_tasknet_prompt("dispose"))
+    where = ("This activity is in the pile — it is filed under no task at all, so there is nothing "
+             "to leave it in and FILE must earn its place on the statement's own words.")
+    jobs, meta = [], {}
+    for i in pool:
+        activity = "; ".join(it["statement"] for it in roots[i]["statements"][:5])
+        prompt = template.safe_substitute(occupation="Software Developers", tasks=tasks, atom=activity,
+                                          home=where, home_members="(no other activities are filed there)")
+        key = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+        for draw in (1, 2):
+            jid = f"place{tag}:{key}:d{draw}"
+            jobs.append({"id": jid, "prompt": prompt})
+            meta[jid] = (i, draw)
+    responses = call(OUT / f"place{tag}_journal.jsonl", jobs, 1500)
+    verdicts = {}
+    for jid, (i, draw) in meta.items():
+        try:
+            raw = responses[jid]["content"]
+            verdicts[(i, draw)] = json.loads(re.search(r"\{.*\}", raw, re.DOTALL).group(0))
+        except (KeyError, TypeError, AttributeError, ValueError):
+            verdicts[(i, draw)] = {"fate": "ERR"}
+    attach, log = {}, []
+    for i in pool:
+        a, b = verdicts[(i, 1)], verdicts[(i, 2)]
+        fa, fb = str(a.get("fate", "")).upper(), str(b.get("fate", "")).upper()
+        agreed = fa == fb and a.get("task") == b.get("task")
+        entry = {"heading": roots[i]["heading"], "draw1": [fa, a.get("task")], "draw2": [fb, b.get("task")]}
+        if agreed and fa == "FILE" and isinstance(a.get("task"), int) and 1 <= a["task"] <= len(published):
+            target = published[a["task"] - 1]
+            attach.setdefault(target, []).append(i)
+            entry.update(outcome="filed", under=roots[target]["heading"])
+        else:
+            entry["outcome"] = (fa.lower() if agreed else "no_concurrence")
+        log.append(entry)
+    filed = {i for v in attach.values() for i in v}
+    out = []
+    for i, r in enumerate(roots):
+        if i in filed:
+            continue
+        if i in attach:
+            extra = [roots[j] for j in attach[i]]
+            r = {**r, "children": r["children"] + extra,
+                 "statements": r["statements"] + [it for x in extra for it in x["statements"]]}
+        elif i in pool:
+            e = next(x for x in log if x["heading"] == r["heading"])
+            r = {**r, "pool": True, "pool_verdict": e["outcome"]}
+        out.append(r)
+    check(out, expected, "leftover placement")
+    summary = {"published_tasks_offered": len(published), "pool_items": len(pool), "filed": len(filed),
+               "outcomes": dict(Counter(e["outcome"] for e in log))}
+    write(OUT / f"placement{tag}.json", {"summary": summary, "log": log})
+    return out, summary
+
+
 def compact_wrappers(node):
     """Remove redundant layers after the run; no API calls, groupings unchanged.
 
@@ -509,7 +676,8 @@ def tree_stats(tree):
               if max(len(c["statements"]) for c in n["children"]) >= .9 * len(n["statements"]))
     total = sum(len(r["statements"]) for r in tree)
     biggest = max(tree, key=lambda r: len(r["statements"]))
-    return {"roots": len(tree), "max_depth": max(depth(r) for r in tree), "internal_nodes": len(internal),
+    return {"roots": len(tree), "published_roots": sum(1 for r in tree if not r.get("pool")),
+            "pool_roots": sum(1 for r in tree if r.get("pool")), "max_depth": max(depth(r) for r in tree), "internal_nodes": len(internal),
             "parent_child_same_heading": same, "one_child_ge_90pct": dom,
             "largest_root": biggest["heading"],
             "largest_root_share": round(len(biggest["statements"]) / total, 3)}
@@ -556,6 +724,15 @@ def main():
     else:
         rows, flat_log = flat_stage(rows, expected)
         write(saved, {"summary": flat_log, "rows": rows})
+    paired = OUT / "flat_pairs_stable.json"
+    if paired.exists():
+        p = json.loads(paired.read_text())
+        rows, pair_log = p["rows"], p["summary"]
+        check(rows, expected, "saved flat_pairs_stable.json")
+    else:
+        rows, pair_log = pair_stage(rows, expected)
+        write(paired, {"summary": pair_log, "rows": rows})
+    flat_log = {"complete_linkage_rounds": flat_log, "pair_rounds": pair_log}
     roots = [{**r, "root_id": r["row_id"]} for r in rows]
     hier_log, all_events = [], []
     for rnd in range(1, MAX_HIER_ROUNDS + 1):
@@ -579,7 +756,9 @@ def main():
              "tree_stats": tree_stats(roots), "ledger_cost": round(ledger(), 6)}
     write(OUT / "tree.json", {"summary": final, "tree": {"heading": "Software Developers", "children": roots}})
     print(json.dumps(final), flush=True)
-    write_compact(roots, expected, final)
+    placed, placement = place_leftovers(roots, expected, "")
+    print(json.dumps({"placement": placement, "ledger": round(ledger(), 4)}), flush=True)
+    write_compact(placed, expected, {**final, "placement": placement})
 
 
 def write_compact(roots, expected, final):
@@ -598,5 +777,19 @@ def compact_only():
     write_compact(saved["tree"]["children"], expected, saved["summary"])
 
 
+def place_only():
+    """Run leftover placement on an existing tree.json, then compact."""
+    _, _, expected = initial_rows()
+    saved = json.loads((OUT / "tree.json").read_text())
+    placed, placement = place_leftovers(saved["tree"]["children"], expected, "_existing")
+    print(json.dumps({"placement": placement}), flush=True)
+    write_compact(placed, expected, {**saved["summary"], "placement": placement})
+
+
 if __name__ == "__main__":
-    compact_only() if "--compact-only" in sys.argv else main()
+    if "--compact-only" in sys.argv:
+        compact_only()
+    elif "--place-only" in sys.argv:
+        place_only()
+    else:
+        main()
