@@ -11,9 +11,12 @@ Fixes over the earlier run:
    3,864 source occurrence tuples from ``tree_root_prompt_confirmed_200.json``.
 2. Flat stage: repeat the 0.84 complete-linkage neighborhood + live TaskNet
    template rounds (lineage rule kept) until a round makes zero merges.
-3. Hierarchy stage: every round sends all current roots to TaskNet K=3 times in
-   different shuffled orders. Two roots share a new parent only if they were
-   grouped together in at least 2 of 3 runs (complete linkage over co-grouping).
+3. Hierarchy stage: every round sends all current roots to TaskNet once, then
+   sends each proposed group back alone (only its members) as a confirmation
+   call. Only groupings the confirmation call repeats become parents; the rest
+   stay roots. On the saved 114-root round 1, confirmation raised the share of
+   merged pairs that recur in held-out repeat calls from 0.35-0.39 to 0.42-0.53
+   (2-of-3 consensus: 0.47) at roughly 2x a single call's cost, not 3x.
 4. Wrapper collapse: when a consensus group is one existing parent plus other
    roots, and that parent holds >=80% of the group's statements or already has
    the group's heading, the other roots join that parent as children instead of
@@ -41,8 +44,6 @@ DATA = Path(os.environ.get(
     "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/rebuild/eval/task_pair_classifier"))
 sys.path.insert(0, str(DATA))
 
-import numpy as np  # noqa: E402
-from sklearn.cluster import AgglomerativeClustering  # noqa: E402
 
 from run_full_tasknet_neighborhoods import WORKER  # noqa: E402
 from run_global_tasknet_470 import parse_global_response  # noqa: E402
@@ -54,8 +55,6 @@ from run_tasknet_repeated_heading_pilot import TEMPLATE  # noqa: E402
 OUT = DATA / "fullcov_1214"
 CAP = 5.00
 WORKERS = 64
-K_RUNS = 3
-AGREE = 2
 DOMINANT_SHARE = 0.80
 MAX_FLAT_ROUNDS = 20
 MAX_HIER_ROUNDS = 20
@@ -87,10 +86,10 @@ def ledger():
     for path in OUT.glob("*_journal.jsonl"):
         events = read_events(path)
         responses = {e["id"]: e for e in events if "reserve" not in e}
-        for e in events:
-            if "reserve" in e:
-                r = responses.get(e["id"], {})
-                total += cost(r["usage"]) if r.get("usage") else e["reserve"]
+        reserves = {e["id"]: e["reserve"] for e in events if "reserve" in e}  # one charge per call ID
+        for jid, reserve in reserves.items():
+            r = responses.get(jid, {})
+            total += cost(r["usage"]) if r.get("usage") else reserve
     return total
 
 
@@ -239,62 +238,71 @@ def hier_round(rnd, roots, expected):
     template = TEMPLATE.read_text()
     max_completion = min(32000, 2000 + 12 * n)
     journal = OUT / f"hier{rnd}_journal.jsonl"
-    prompts = []
-    for seed in range(1, K_RUNS + 1):
-        order = list(range(n))
-        random.Random(f"{rnd}:{seed}").shuffle(order)
+    def prompt_for(indexes):
         lines = [f"{i}. {roots[k]['heading']} (reported by {postings(roots[k])})"
-                 for i, k in enumerate(order, 1)]
-        prompt = template.replace("$items", "\n".join(lines))
-        prompts.append((seed, order, prompt, hashlib.sha256(prompt.encode()).hexdigest()[:16]))
-    runs, pending = {}, list(prompts)
-    for attempt in (1, 2, 3):
-        if not pending:
-            break
-        suffix = "" if attempt == 1 else "\nUse each numbered input ID at most once across all clusters."
-        jobs = [{"id": f"r{rnd}s{seed}:{key}:{attempt}", "prompt": prompt + suffix}
-                for seed, _, prompt, key in pending]
-        responses = call(journal, jobs, max_completion)
-        still = []
-        for (seed, order, prompt, key), job in zip(pending, jobs):
-            r = responses.get(job["id"], {})
+                 for i, k in enumerate(indexes, 1)]
+        return template.replace("$items", "\n".join(lines))
+
+    def ask(tag, indexes, max_tokens, attempts):
+        """Return groups over root indexes from the first valid attempt, else None."""
+        prompt = prompt_for(indexes)
+        key = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+        for attempt in range(1, attempts + 1):
+            suffix = "" if attempt == 1 else "\nUse each numbered input ID at most once across all clusters."
+            jid = f"r{rnd}{tag}:{key}:{attempt}"
+            r = call(journal, [{"id": jid, "prompt": prompt + suffix}], max_tokens).get(jid, {})
             try:
                 if r.get("error") or r.get("finish_reason") not in {None, "stop"}:
                     raise ValueError("incomplete")
-                groups, overlaps = parse_global_response(r["content"], [roots[k] for k in order])
-                runs[seed] = {"seed": seed, "attempt": attempt, "overlaps": overlaps,
-                              "groups": [{"heading": g["heading"],
-                                          "members": [order[i - 1] for i in g["members"]]}
-                                         for g in groups]}
+                groups, overlaps = parse_global_response(r["content"], [roots[k] for k in indexes])
+                return [{"heading": g["heading"], "members": [indexes[i - 1] for i in g["members"]]}
+                        for g in groups], overlaps
             except (ValueError, KeyError, TypeError):
-                still.append((seed, order, prompt, key))
-        pending = still
-    if pending:
-        raise RuntimeError(f"Hierarchy round {rnd}: seeds {[p[0] for p in pending]} had no valid response")
-    runs = [runs[s] for s in sorted(runs)]
-    together = np.zeros((n, n), dtype=np.float32)
-    for run in runs:
-        for g in run["groups"]:
-            m = g["members"]
-            if len(m) > 1:
-                together[np.ix_(m, m)] += 1
-    np.fill_diagonal(together, K_RUNS)
-    distance = 1 - together / K_RUNS
-    labels = AgglomerativeClustering(n_clusters=None, metric="precomputed", linkage="complete",
-                                     distance_threshold=1 - AGREE / K_RUNS + 1e-6).fit_predict(distance)
-    clusters = {}
-    for i, lab in enumerate(labels):
-        clusters.setdefault(int(lab), []).append(i)
+                continue
+        return None, None
+
+    # 1) One call over all roots proposes groups.
+    order = list(range(n))
+    random.Random(f"{rnd}").shuffle(order)
+    proposed, overlaps = ask("main", order, max_completion, 3)
+    if proposed is None:
+        raise RuntimeError(f"Hierarchy round {rnd}: no valid main response in 3 attempts")
+    proposals = [g for g in proposed if len(g["members"]) > 1]
+
+    # 2) One confirmation call per proposed group, shown only that group's members.
+    #    A merge survives only where the confirmation call groups the roots again.
+    #    Confirmation calls run in parallel through one journal batch.
+    template_jobs = []
+    for gi, g in enumerate(proposals, 1):
+        prompt = prompt_for(g["members"])
+        key = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+        template_jobs.append({"id": f"r{rnd}c{gi}:{key}:1", "prompt": prompt})
+    call(journal, template_jobs, 2000)
+    confirm_log, accepted = [], []
+    for gi, g in enumerate(proposals, 1):
+        sub, _ = ask(f"c{gi}", g["members"], 2000, 2)
+        if sub is None:
+            confirm_log.append({"proposed": g["heading"], "outcome": "confirm_failed_dropped"})
+            continue
+        kept = [s for s in sub if len(s["members"]) > 1]
+        if len(kept) == 1 and set(kept[0]["members"]) == set(g["members"]):
+            accepted.append((g["members"], g["heading"]))
+            confirm_log.append({"proposed": g["heading"], "outcome": "confirmed"})
+        elif kept:
+            accepted.extend((s["members"], s["heading"]) for s in kept)
+            confirm_log.append({"proposed": g["heading"], "outcome": "split",
+                                "kept": [s["heading"] for s in kept],
+                                "released": len(g["members"]) - sum(len(s["members"]) for s in kept)})
+        else:
+            confirm_log.append({"proposed": g["heading"], "outcome": "rejected"})
+    grouped = {i for members, _ in accepted for i in members}
+    clusters = accepted + [([i], None) for i in range(n) if i not in grouped]
+
     new_roots, events = [], []
-    for gi, members in enumerate(sorted(clusters.values(), key=min), 1):
+    for gi, (members, heading) in enumerate(sorted(clusters, key=lambda c: min(c[0])), 1):
         if len(members) == 1:
             new_roots.append(roots[members[0]])
             continue
-        mset = set(members)
-        # Heading: the TaskNet cluster (any run) that best matches the consensus group.
-        best = max(((len(mset & set(g["members"])) / len(mset | set(g["members"])), -run["seed"], g["heading"])
-                    for run in runs for g in run["groups"] if len(g["members"]) > 1))
-        heading = best[2]
         group = [roots[i] for i in members]
         total = sum(len(r["statements"]) for r in group)
         host = None
@@ -319,10 +327,10 @@ def hier_round(rnd, roots, expected):
     summary = {"round": rnd, "input_roots": n, "output_roots": len(new_roots),
                "new_parents": sum(e["type"] == "new_parent" for e in events),
                "absorbed_into_existing": sum(e["type"] == "absorbed" for e in events),
-               "run_overlaps": [r["overlaps"] for r in runs],
-               "run_multi_groups": [sum(len(g["members"]) > 1 for g in r["groups"]) for r in runs],
-               "run_attempts": [r["attempt"] for r in runs]}
-    write(OUT / f"hier{rnd}.json", {"summary": summary, "events": events, "runs": runs, "roots": new_roots})
+               "main_overlaps_resolved": overlaps, "proposed_groups": len(proposals),
+               "confirm_outcomes": dict(Counter(c["outcome"] for c in confirm_log))}
+    write(OUT / f"hier{rnd}.json", {"summary": summary, "events": events, "proposed": proposals,
+                                     "confirmations": confirm_log, "roots": new_roots})
     return summary, events, new_roots
 
 
@@ -351,11 +359,13 @@ def tree_stats(tree):
 
 def rounds_markdown(hier_log, all_events):
     md = ["# Full-coverage rerun: hierarchy rounds", "",
-          "Each round sends all roots to TaskNet 3 times in shuffled order; roots grouped together "
-          "in at least 2 of 3 runs share a parent. \"Absorbed\" means the roots joined an existing "
-          "parent instead of adding a level.", ""]
+          "Each round sends all roots to TaskNet once; each proposed group is then sent back alone "
+          "and kept only where that confirmation call groups the roots again. \"Absorbed\" means "
+          "the roots joined an existing parent instead of adding a level.", ""]
     for s, events in zip(hier_log, all_events):
-        md += [f"## Round {s['round']}: {s['input_roots']} roots → {s['output_roots']}", ""]
+        md += [f"## Round {s['round']}: {s['input_roots']} roots → {s['output_roots']}", "",
+               f"Proposed {s['proposed_groups']} groups; confirmation outcomes: "
+               f"{s['confirm_outcomes']}.", ""]
         if not events:
             md += ["No consensus groups; stopped.", ""]
         for e in events:
