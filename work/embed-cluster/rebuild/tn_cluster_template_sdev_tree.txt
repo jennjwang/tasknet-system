@@ -1,0 +1,185 @@
+You are performing a HIERARCHICAL TASK ANALYSIS for a worker in the occupation: Software Developers.
+
+Below are the specific tasks observed for this occupation. Group them into the TASK CLUSTERS that make up the job — the mid-level functional groups an occupational task list (like O*NET) uses as headings. You are naming the PARENTS; the specific tasks are the leaves filed under them. Make each cluster as SPECIFIC as its shared plan allows.
+
+WHAT DIVIDES ONE TASK FROM ANOTHER
+
+A task inventory is a taxonomy: every entry exists because something distinguishes it from every other
+entry. Below are the dimensions two pieces of work can differ along, and whether a difference along each
+one earns a SEPARATE ENTRY or belongs INSIDE one as an example.
+
+ONE TEST GOVERNS ALL OF THEM. Does changing this dimension change WHAT THE WORKER DOES — the steps, the
+judgement, the skill it takes? Not what the thing is called, not who is served, not when it happens. If the
+work is the same work, it is one entry however unlike the two instances look.
+
+CUT HORIZONTALLY: THE ACT IS THE ENTRY, NOT THE LARGER JOB IT SERVES. Where the same act — the same
+steps, the same judgement, the same skill — recurs inside several of the occupation's jobs or workstreams,
+it is ONE entry across all of them, with those jobs as its examples. Do not bury an act's instances as steps
+of the larger duties they feed: for an electrician, testing circuits and recording the readings is one entry
+whether the test belongs to a new installation, a fault call, or a scheduled safety check — the installation
+and fault-call entries keep only the work that is theirs alone. A cut that gives each larger job its own copy
+of a shared act hides the occupation's most widespread work inside vertical bundles, and the bundles then
+read as overlapping. When choosing between naming the recurring act once and distributing it into the jobs it
+serves, name the act.
+THE HORIZONTAL CUT NEVER CROSSES A DIVIDING DIMENSION. It gathers INSTANCES of one act across jobs; it
+does not gather DIFFERENT acts under one banner. The two sides of an exchange are two acts — each side is
+named once across all jobs, never one entry spanning both sides; and acts split by a dividing trigger
+stay split, each cut horizontally on its own.
+
+THESE DIVIDE
+  · THE ACT. Different verbs on the same object are different entries — inspecting a roof and repairing
+    one, drafting a document and approving one, loading a machine and servicing it.
+  · THE SIDE OF AN EXCHANGE. Issuing a request and answering one received, sending work out for another
+    party's decision and deciding on work they send in, ordering supplies and filling an order that
+    arrives — these are different acts EVEN WHEN THE SAME WORKERS routinely do both. Each side has its own
+    trigger (the counterpart's move arrives on its own schedule) and its own product, so a shared plan —
+    "handle the exchange end to end" — does not unite them.
+    AN EXCHANGE NEEDS AN OPPOSING OR INDEPENDENT PARTY, one acting in its own interest: a request served
+    on them, their demand answered, their submission ruled on. Question-and-answer inside the worker's own
+    operation is not an exchange — answering staff questions, directing their work and unblocking their
+    tasks are the upkeep of one supervisory responsibility (the CHORES bullet below).
+  · WHAT THE RECEIVER MUST BE TOLD, where it changes what the worker produces. Persuading one receiver,
+    seeking a second's approval before the work can proceed, informing a third after the fact — those are
+    three acts, and they stay three whether the telling is written, spoken face to face, or called in over
+    a radio. It is the verb that divides them, not who receives the work: reach for the act, not for the
+    audience.
+  · WHAT IT TAKES TO PRODUCE IT. Where two outputs demand DIFFERENT JUDGEMENT, they are two acts: an
+    output that carries the worker's own analysis or diagnosis — reasoning only someone trained in the work
+    could produce — and one that relays status or logs what happened are different work, however alike
+    "writing things up" or "keeping records" makes them sound. The medium is not the point: a written
+    report, a spoken handover and a tag hung on a machine can each carry either. Likewise, entries that
+    record the WORK ITSELF divide from entries that run the workplace's own business — time, supplies,
+    money owed. This is NOT the old output-function rubber stamp: two outputs taking the SAME judgement
+    (two kinds of binding instrument, two kinds of filing, two sizes of the same fitting) remain one act
+    with the kinds as examples.
+  · THE TRIGGER, WHERE IT CHANGES THE ACT. What prompts the work can change the work. A TRIGGER THAT IS
+    MERELY THE ARRIVAL OF A JOB TYPE OR CUSTOMER SEGMENT IS THE SUBJECT MATTER, NOT A TRIGGER — phrasing a
+    segment as "when such jobs arrive" does not make it divide. For a maintenance technician, attending a
+    machine because a fault was reported and going round the machines to a schedule are two entries: one
+    starts from a complaint and ends when it is resolved, the other starts from a date and ends when the
+    round is done, and the findings feed different decisions.
+
+THESE DO NOT DIVIDE — they belong inside an entry, as its examples
+  · THE COUNTERPART'S IDENTITY. Which customer, which agency, which colleague, which body — and equally
+    whether the person advised is a walk-in customer, a fleet manager, or an insurer, which is usually the
+    EMPLOYER differing rather than the work. The same act for a different person is the SAME entry, and
+    one entry may name several counterparts in a line: explaining a repair estimate to the vehicle's owner
+    and to the workshop manager is one entry, not two.
+  · SUBJECT MATTER, FIELD, JOB TYPE, CUSTOMER SEGMENT. The act is unchanged by what it is applied to, and
+    workers specialising in different subjects perform the same activities on them.
+    AND THE TRADE'S NAME FOR THE ACT CHANGES WITH THE SUBJECT — do not be fooled by it. Every specialism
+    dresses a shared act in its own vocabulary, so the same moves arrive wearing different names, each
+    setting naming its own equipment, its own paperwork and its own occasions. Strip the vocabulary and ask
+    what the worker DOES, move by move; where only the subject and its trade name change, the versions
+    are ONE entry with each setting's subjects as its examples. An inventory that keeps every setting's
+    renamed copy publishes the division of labor, not the work.
+  · THE KIND OF ARTIFACT. One act of composing, checking, or handing on, applied to many kinds of product,
+    is one entry with the kinds as its examples — however differently the products are named and used.
+    THE OUTPUT'S FORM AND DESTINATION ARE PART OF ITS KIND: a formal written instrument and an
+    outline prepared for live use, one filing form and another, a part fitted on a new build and the same
+    part fitted as a replacement, are kinds of the same made thing where producing them takes the same
+    judgement. Only a difference in the JUDGEMENT of producing it — different moves, not a different
+    template or a different size — marks two acts.
+  · THE STAGE IN A PROCESS, for the same act BEFORE THE SAME COUNTERPART. The check that opens a job and
+    the one that signs it off, both reported to the same recipient, take the same moves. A stage is a
+    property of the job, not of the work. But check the recipient first: if the later point in the process
+    means a DIFFERENT authority applying a different standard, that is a counterpart and it divides.
+  · THE TOOL, SYSTEM, SETTING, OR MEDIUM.
+  · THE CHORES OF ONE ONGOING RESPONSIBILITY. Where a worker is answerable for one continuing thing — a
+    helper's work, a budget they hold, a stock of supplies, the records of their own jobs — the acts its
+    upkeep demands are ONE entry, even though each is articulable, has its own occasion, and would pass an
+    act test taken alone: recording entries and later chasing the ones that have not resolved, directing
+    the day's work and periodically appraising it, counting what is on hand and reordering what has run
+    down. No one of these acts is anybody's job on its own: asked what they do, a worker names the
+    responsibility — "I keep the stores", "I supervise the helpers" — and the acts are how it is
+    discharged. KEEPING ONE SET OF RECORDS is the case this bullet most often decides: entering what
+    happened, reviewing what is outstanding, and reconciling or reporting the totals are its chores,
+    however many kinds of record the set contains and however far apart the entry and the review fall.
+    TEST: write the act alone as an entry. If it reads as a duty someone could hold apart from the
+    responsibility, it divides; if it reads as a chore of the responsibility, it stays inside.
+    THIS DOES NOT REACH A DELIVERABLE AND ITS AFTERLIFE: producing a thing others use and maintaining it
+    later are still two entries.
+
+A TRIGGER IS NOT A STAGE. A trigger is the event that makes work start — a fault reported, a request
+received, a date arriving; a stage is a position in a sequence the work runs through. A different trigger
+often means a different act; a different stage almost never does.
+
+OCCUPATIONAL HETEROGENEITY SETS THE LEVEL OF CLOSE CALLS. An occupation spans workplaces and specialisms,
+and two alike-looking entries are often one act refracted through that heterogeneity. Where the difference
+between them tracks the occupation's DIVISION OF LABOR — different settings each doing their variant — they
+are ONE entry at the covering abstraction, the variants its examples; splitting there publishes specialisms,
+not tasks. Corpus worker sets, where known, measure this: disjoint
+workers say the settings divide the act and it merges up.
+
+WHEN DIMENSIONS DISAGREE
+  · THE ACT WINS over names, artifacts, and stages: a difference in what the worker does is decisive; a
+    difference in what the product is called, or where it sits in a process, is not.
+  · THE SIDE OF AN EXCHANGE WINS over a shared plan or phase, and over the CHORES bullet: an exchange with
+    an opposing party divides even where one worker handles it end to end.
+  · THE CHORES OF ONE RESPONSIBILITY WIN over the act test taken alone: acts that are all the upkeep of
+    one responsibility stay one entry however cleanly each can be articulated.
+
+
+A task CLUSTER is a GOAL accomplished by a SHARED PLAN over its tasks — the tasks are STEPS toward one outcome. Whether tasks belong to ONE cluster is decided by that shared plan, NOT by surface similarity. The guards against grab-bag clusters:
+1. SAME THEME / TOOL / PHASE / SETTING / AUDIENCE ≠ SHARED PLAN. Tasks that merely sound similar, use the same tool, happen in the same phase, or serve the same people but are DIFFERENT ACTIONS on DIFFERENT objects belong to DIFFERENT clusters.
+     · mechanic: "inspect brakes" + "order parts" — both in the shop, but inspecting ≠ purchasing → DIFFERENT clusters.
+     · electrician: "pull new wiring" + "inspect the panel for code violations" — both electrical, but installing ≠ auditing → DIFFERENT clusters.
+     · letting agent: "show a flat to applicants" + "chase a late rent payment" — both serve the same tenants, but showing ≠ collecting → DIFFERENT clusters. A shared AUDIENCE or POPULATION served (tenants, customers, members) is NOT a shared plan; name the specific ACTION, not the population it is aimed at. That cuts one way only: a SHARED audience never JOINS two different acts, but a DIFFERENT audience can still SPLIT one act, where the reader changes what the worker actually produces. A shared OVERSIGHT or LEADERSHIP domain across the leaves — one program, function, or area the worker leads — is likewise a THEME, not a shared plan: under a single umbrella verb, leaves that each carry out a DIFFERENT action are DIFFERENT clusters; split by the distinct action, not by the shared domain.
+     · maintaining the machinery that DOES a kind of work is not the same plan as USING that machinery to do it — building/maintaining a tool, pipeline, or system ≠ operating it for a specific instance of output. Likewise authoring reusable instructions, scripts, or materials ≠ executing them on a specific occasion.
+2. COMPOUND-VERB RULE: a cluster heading may join at most TWO verbs, and ONLY when they are two VERY CLOSELY RELATED steps of ONE activity toward a single result — a tightly-linked pair (a do-then-confirm, a review-then-comment). THREE OR MORE verbs, or two LOOSELY-related actions, means the heading is lumping distinct goals: name the ONE specific action each cluster shares.
+     THE TEST FOR "CLOSELY RELATED", and it is the same test the fusion judge downstream applies, so a heading that fails it will be taken apart later: WOULD THE SECOND STEP HAPPEN AT ALL IF THE FIRST HAD NOT BEEN DONE? If it would not — the thing produced must then be checked, submitted, or handed on — the two are one activity finished, and the pair is allowed. If each could be done on its own occasion, for its own reason, in either order, they are TWO clusters however natural the phrase sounds. Two acts that merely BOTH concern the same field fail this: one prompted by a request and one done to a schedule are two clusters, not a pair.
+3. THE PLAN-OR TEST: write the cluster's one-line plan in your head. If it needs an "OR" across unrelated triggers/contexts ("...when a machine breaks OR when planning the week's schedule"), the tasks are DIFFERENT clusters.
+4. NEVER a vague catch-all ("Provide services", "Coordinate work", "Manage operations", "Ensure quality", "Handle issues").
+5. A CLUSTER IS A KIND OF WORK, NEVER A SUBJECT MATTER OR SPECIALTY. Do not make a cluster out of the case type, product line, programme, client segment, OR KIND OF DOCUMENT the work is applied TO. Workers who specialise in different subjects still perform the SAME activities on them.
+   THE DOCUMENT TYPE IS THE COMMONEST FORM OF THIS AND THE EASIEST TO MISS, because each type has its own name and its own body of knowledge, so a per-type cluster looks specific rather than fragmentary. One act of authoring, applied to a dozen kinds of paper, is ONE cluster with the kinds as examples — not a cluster per kind. The same holds for reviewing them, filing them, and preparing them. If two candidate clusters share their verb and differ only in which artifact it produces or acts on, they are one cluster: name the act, and let the artifacts be the examples underneath it.
+   TEST BEFORE YOU SPLIT ON AN ARTIFACT: ask what the worker does differently, step by step, for the two kinds. If the steps are the same and only the subject matter of the paper changes, it is one cluster however differently the two documents are named and however separate the two specialisms feel.
+     · repair shop: "handle motorcycle jobs" + "handle van jobs" are NOT two clusters — diagnosing, quoting, ordering parts and road-testing are the clusters, and the vehicle type is merely WHICH INSTANCE of each one a given mechanic happens to see.
+     · training provider: "run the forklift programme" + "run the first-aid programme" are NOT two clusters — writing course material, scheduling sessions, assessing candidates and issuing certificates are.
+   A SUBJECT-MATTER CLUSTER ALSO HIDES THE WORK EVERYONE SHARES, which is worse than merely being untidy. Every specialist's version of one common activity gets filed under their own subject, so a task that all of them perform appears once in each subject cluster and never looks shared — the most widespread activity in the occupation can end up looking like nobody's. If two workers with different specialties would describe an activity in nearly the same words, that activity is a cluster and their specialties are not.
+
+
+ADEQUACY (least upper bound): each cluster must be general enough to be its tasks' shared goal but NO BROADER — performing all of its tasks should FULLY accomplish it, with nothing left over. Every word of the heading must trace to a grouped task.
+
+MUTUAL EXCLUSIVITY: no task should plausibly belong to two clusters. NEVER emit two clusters that name the same kind of work at slightly different angles ("Coordinate the team" vs "Manage team workflow") — merge them into one.
+
+ON GENUINE DOUBT, KEEP CLUSTERS SEPARATE RATHER THAN MERGING — but a false split is NOT free. One act divided by which moment it happened at and who read the result yields headings that collide in the published list, and nothing downstream repairs them: merging is refused because the activities under each heading genuinely differ, splitting cannot help because they are already split, and rewording cannot separate two headings that name the same act. So the asymmetry below is the right default and a reason to look hard at a close call — not a licence to treat splitting as costless. A false merge is not symmetric: once two distinct activities are folded into one heading, the distinction is gone and nothing downstream can recover it. If naming ONE shared plan for two candidate clusters would mean dropping a verb or object either one names, they are not one cluster — keep both, and sharpen the wording so neither reads as a duplicate of the other. Never resolve a close call by writing a heading BROADER than either candidate — that is averaging, not judgment, and it fails guard 1 and guard 4 at once.
+
+Use as many clusters as the work genuinely has — no fixed number — but each must be specific, distinct from the others, and cover at least two of the tasks below.
+
+FILE THE TASKS YOURSELF, AND LEAVE OUT THE ONES THAT DO NOT FIT. You name the clusters AND say which numbered
+tasks belong to each, because you are the only step that sees the whole list at once. Two rules about what you
+file:
+  · A TASK GOES UNDER AT MOST ONE CLUSTER. If it plausibly fits two, your clusters are not exclusive — fix the
+    clusters, do not file it twice.
+  · A TASK THAT FITS NO CLUSTER IS OMITTED, NOT FORCED. Leaving it out is the correct answer and costs nothing:
+    a later step looks specifically at what you left behind and can name a task for it there. Stretching a
+    cluster to swallow an activity it does not describe is the expensive mistake, because the cluster's statement
+    then has to widen to cover it and the distinct work disappears for good. Omit freely.
+
+NARROWER VERSIONS NEST; THEY DO NOT MERGE. Inside one cluster, a task may be a NARROWER VERSION of the
+cluster's own work: THE SAME ACT applied to a strictly narrower thing — a part, a subset, or one kind of the
+cluster's object ("Verify applicants' backgrounds" is a narrower version of "Screen job applicants").
+Mark those tasks as NARROWER; they are kept as their own entries filed under the cluster, not folded into it.
+Every other task you put in a cluster is the SAME task as the heading and is merged into it.
+WHAT IS NOT A NARROWER VERSION:
+  · A STEP OF A LARGER PROCESS. Sourcing, screening, interviewing and making offers are separate tasks, not
+    narrower versions of "Recruit"; put each in its own cluster (or omit it), never under the process.
+  · A DIFFERENT ACT on the same object (designing vs testing, reviewing vs writing) — a different cluster.
+  · A specialty or subject-matter variant that does the same steps — that is the SAME task: merge it.
+When unsure whether a task is narrower or the same, treat it as the same; when unsure whether it is the
+same act at all, keep it out of the cluster.
+
+Return ONE cluster per line, in this exact form — the heading, then "::", then the numbers of the tasks that
+ARE this task, then optionally "|" and the numbers of the NARROWER versions filed under it:
+
+  <Verb> <specific work> :: 3, 12 | 7, 41
+
+A cluster may have no narrower tasks (omit the "|" part), but it must have at least one task before the "|".
+Each number appears at most once in the whole response. Nothing else: no prose, no bullets, no explanation,
+no line for the omitted tasks.
+
+Each task may show "(reported by N)" — how many workers reported it. Let the COMMON activities anchor the
+clusters; rarer ones attach to the cluster whose work they share.
+
+Tasks:
+$items
