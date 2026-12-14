@@ -1,0 +1,401 @@
+"""Full-coverage rerun of the Software Developer TaskNet tree (2026-12-14).
+
+Reads the existing pipeline directory (DATA, untracked in git) and writes only
+to ``DATA/fullcov_1214/``; no earlier output is overwritten.
+
+Fixes over the earlier run:
+
+1. Coverage: the 1,442 tree nodes that sat in singleton embedding neighborhoods
+   (and so never reached TaskNet) are carried forward as their own rows, next to
+   the 470 stable representatives. Every stage validates the full multiset of
+   3,864 source occurrence tuples from ``tree_root_prompt_confirmed_200.json``.
+2. Flat stage: repeat the 0.84 complete-linkage neighborhood + live TaskNet
+   template rounds (lineage rule kept) until a round makes zero merges.
+3. Hierarchy stage: every round sends all current roots to TaskNet K=3 times in
+   different shuffled orders. Two roots share a new parent only if they were
+   grouped together in at least 2 of 3 runs (complete linkage over co-grouping).
+4. Wrapper collapse: when a consensus group is one existing parent plus other
+   roots, and that parent holds >=80% of the group's statements or already has
+   the group's heading, the other roots join that parent as children instead of
+   creating a new level.
+
+API: live template ``tn_cluster_template_sdev.txt`` via the existing WORKER over
+the skampere1 SSH control socket, 64 workers, every request journaled and fsynced
+before sending, $5 cap across all journals in ``fullcov_1214/``. Re-running
+resumes from the journals.
+"""
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+DATA = Path(os.environ.get(
+    "TN_FULLCOV_DATA",
+    "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/rebuild/eval/task_pair_classifier"))
+sys.path.insert(0, str(DATA))
+
+import numpy as np  # noqa: E402
+from sklearn.cluster import AgglomerativeClustering  # noqa: E402
+
+from run_full_tasknet_neighborhoods import WORKER  # noqa: E402
+from run_global_tasknet_470 import parse_global_response  # noqa: E402
+from run_scaled_recursive_regroup import (apply_pass, build_cases, candidates_for,  # noqa: E402
+                                          source_signature)
+from run_scaled_regroup_pass import parse_response  # noqa: E402
+from run_tasknet_repeated_heading_pilot import TEMPLATE  # noqa: E402
+
+OUT = DATA / "fullcov_1214"
+CAP = 5.00
+WORKERS = 64
+K_RUNS = 3
+AGREE = 2
+DOMINANT_SHARE = 0.80
+MAX_FLAT_ROUNDS = 20
+MAX_HIER_ROUNDS = 20
+SOCKET = Path.home() / ".ssh/cm-jwang400@skampere1.stanford.edu:22"
+
+
+def cost(usage):
+    return usage["prompt_tokens"] * .25e-6 + usage["completion_tokens"] * 2e-6
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def norm(text):
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+# ---------------------------------------------------------------- API layer
+def read_events(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def ledger():
+    """Recorded usage where present, else the full reservation, across all journals."""
+    total = 0.0
+    for path in OUT.glob("*_journal.jsonl"):
+        events = read_events(path)
+        responses = {e["id"]: e for e in events if "reserve" not in e}
+        for e in events:
+            if "reserve" in e:
+                r = responses.get(e["id"], {})
+                total += cost(r["usage"]) if r.get("usage") else e["reserve"]
+    return total
+
+
+def credentials():
+    env_file = next(p / "onet/.env" for p in DATA.parents if (p / "onet/.env").is_file())
+    config = {}
+    for line in env_file.read_text().splitlines():
+        name, _, value = line.partition("=")
+        if name.strip() == "NEW_API_KEY":
+            config["key"] = value.strip().strip('"').strip("'")
+        elif name.strip() == "CLAUDE_BASE_URL":
+            config["url"] = value.strip().strip('"').strip("'")
+    return config
+
+
+def call(journal_path, jobs, max_completion):
+    """Send jobs not already answered in the journal; return {job_id: response}."""
+    events = read_events(journal_path)
+    responses = {e["id"]: e for e in events if "reserve" not in e}
+    todo = [j for j in jobs if j["id"] not in responses]
+    if not todo:
+        return responses
+    reserves = [(len(j["prompt"].encode()) + 256) * .25e-6 + max_completion * 2e-6 for j in todo]
+    spent = ledger()
+    if spent + sum(reserves) > CAP:
+        raise RuntimeError(f"Spend cap ${CAP} would be exceeded (ledger ${spent:.4f})")
+    with journal_path.open("a") as journal:
+        def append(event):
+            journal.write(json.dumps(event, ensure_ascii=False) + "\n")
+            journal.flush()
+            os.fsync(journal.fileno())
+        for job, reserve in zip(todo, reserves):
+            append({"id": job["id"], "reserve": reserve})
+        config = {"jobs": todo, "workers": WORKERS, "max_completion_tokens": max_completion,
+                  **credentials()}
+        command = ["ssh", "-S", str(SOCKET), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                   "skampere1", shlex.join(["python3", "-c", WORKER.replace("timeout=90", "timeout=600")])]
+        with tempfile.TemporaryFile(mode="w+t") as payload:
+            json.dump(config, payload)
+            payload.seek(0)
+            with subprocess.Popen(command, stdin=payload, stdout=subprocess.PIPE, text=True) as proc:
+                for line in proc.stdout:
+                    record = json.loads(line)
+                    append(record)
+                    responses[record["id"]] = record
+                if proc.wait():
+                    raise RuntimeError("SSH worker failed; journal retained for resume")
+    return responses
+
+
+# ---------------------------------------------------------------- stage 1
+def initial_rows():
+    src = json.loads((DATA / "tree_root_prompt_confirmed_200.json").read_text())["tree"]
+    stable = json.loads((DATA / "scaled_recursive_stable.json").read_text())["representatives"]
+    rows = [{**r, "lineage": [f"n{x}" for x in r["lineage"]]} for r in stable]
+    covered = {s["node_id"] for r in stable for item in r["statements"] for s in item["sources"]}
+
+    def walk(n):
+        yield n
+        for c in n["children"]:
+            yield from walk(c)
+    nodes = [n for r in src["children"] for n in walk(r)]
+    added = 0
+    for n in nodes:
+        if not n["input_nodes"] or n["id"] in covered:
+            continue
+        by_text = {}
+        for e in n["input_nodes"]:
+            for t in e["tasks"]:
+                by_text.setdefault(t["statement"], []).append(
+                    {"node_id": n["id"], "map_node_id": e["id"], "occurrences": t["occurrences"]})
+        rows.append({"row_id": f"t:{n['id']}", "heading": n["heading"], "lineage": [f"t:{n['id']}"],
+                     "statements": [{"statement": k, "sources": v} for k, v in by_text.items()]})
+        added += 1
+    expected = Counter(tuple(o) for n in nodes for e in n["input_nodes"]
+                       for t in e["tasks"] for o in t["occurrences"])
+    check(rows, expected, "stage 1")
+    return rows, added, expected
+
+
+def check(rows, expected, where):
+    got = source_signature(rows)[1]
+    if got != expected:
+        raise ValueError(f"{where}: occurrence coverage changed ({sum(got.values())} vs "
+                         f"{sum(expected.values())})")
+
+
+# ---------------------------------------------------------------- stage 2
+def flat_stage(rows, expected):
+    log = []
+    for rnd in range(1, MAX_FLAT_ROUNDS + 1):
+        candidates = candidates_for(rows)
+        if not candidates:
+            log.append({"round": rnd, "candidates": 0, "merges": 0, "rows_after": len(rows)})
+            print(json.dumps({"flat": log[-1]}), flush=True)
+            break
+        cases = build_cases(candidates)
+        journal = OUT / f"flat{rnd}_journal.jsonl"
+        results = {}
+        for attempt in (1, 2):
+            jobs = []
+            for key, case in cases.items():
+                if key in results:
+                    continue
+                prompt = case["prompt"]
+                if attempt == 2:
+                    prompt += "\nCheck the output: use only numbered input IDs, each at most once."
+                jobs.append({"id": f"{key}:{attempt}", "prompt": prompt, "case": key})
+            if not jobs:
+                break
+            responses = call(journal, [{"id": j["id"], "prompt": j["prompt"]} for j in jobs], 2000)
+            for j in jobs:
+                r = responses.get(j["id"], {})
+                try:
+                    if r.get("error") or r.get("content") is None:
+                        raise ValueError("no content")
+                    results[j["case"]] = parse_response(r["content"], cases[j["case"]]["statements"])
+                except ValueError:
+                    pass
+        unresolved = [k for k in cases if k not in results]
+        # An unresolved neighborhood keeps every member unchanged (explicit singletons).
+        out = []
+        for key, case in cases.items():
+            groups = results.get(key) or [{"heading": m["heading"], "members": [i]}
+                                          for i, m in enumerate(case["members"], 1)]
+            out.append({"neighborhood": case["neighborhood"], "groups": groups})
+        rows, merges = apply_pass(rows, candidates, out, 100 + rnd)
+        check(rows, expected, f"flat round {rnd}")
+        entry = {"round": rnd, "candidates": len(candidates), "merges": merges,
+                 "unresolved_kept_unchanged": len(unresolved), "rows_after": len(rows)}
+        log.append(entry)
+        write(OUT / f"flat{rnd}.json", {"summary": entry, "rows": rows})
+        print(json.dumps({"flat": entry, "ledger": round(ledger(), 4)}), flush=True)
+        if merges == 0:
+            break
+    return rows, log
+
+
+# ---------------------------------------------------------------- stage 3
+def postings(row):
+    return len({tuple(o[:2]) for it in row["statements"] for s in it["sources"] for o in s["occurrences"]})
+
+
+def hier_round(rnd, roots, expected):
+    n = len(roots)
+    template = TEMPLATE.read_text()
+    max_completion = min(32000, 2000 + 12 * n)
+    journal = OUT / f"hier{rnd}_journal.jsonl"
+    prompts = []
+    for seed in range(1, K_RUNS + 1):
+        order = list(range(n))
+        random.Random(f"{rnd}:{seed}").shuffle(order)
+        lines = [f"{i}. {roots[k]['heading']} (reported by {postings(roots[k])})"
+                 for i, k in enumerate(order, 1)]
+        prompt = template.replace("$items", "\n".join(lines))
+        prompts.append((seed, order, prompt, hashlib.sha256(prompt.encode()).hexdigest()[:16]))
+    runs, pending = {}, list(prompts)
+    for attempt in (1, 2, 3):
+        if not pending:
+            break
+        suffix = "" if attempt == 1 else "\nUse each numbered input ID at most once across all clusters."
+        jobs = [{"id": f"r{rnd}s{seed}:{key}:{attempt}", "prompt": prompt + suffix}
+                for seed, _, prompt, key in pending]
+        responses = call(journal, jobs, max_completion)
+        still = []
+        for (seed, order, prompt, key), job in zip(pending, jobs):
+            r = responses.get(job["id"], {})
+            try:
+                if r.get("error") or r.get("finish_reason") not in {None, "stop"}:
+                    raise ValueError("incomplete")
+                groups, overlaps = parse_global_response(r["content"], [roots[k] for k in order])
+                runs[seed] = {"seed": seed, "attempt": attempt, "overlaps": overlaps,
+                              "groups": [{"heading": g["heading"],
+                                          "members": [order[i - 1] for i in g["members"]]}
+                                         for g in groups]}
+            except (ValueError, KeyError, TypeError):
+                still.append((seed, order, prompt, key))
+        pending = still
+    if pending:
+        raise RuntimeError(f"Hierarchy round {rnd}: seeds {[p[0] for p in pending]} had no valid response")
+    runs = [runs[s] for s in sorted(runs)]
+    together = np.zeros((n, n), dtype=np.float32)
+    for run in runs:
+        for g in run["groups"]:
+            m = g["members"]
+            if len(m) > 1:
+                together[np.ix_(m, m)] += 1
+    np.fill_diagonal(together, K_RUNS)
+    distance = 1 - together / K_RUNS
+    labels = AgglomerativeClustering(n_clusters=None, metric="precomputed", linkage="complete",
+                                     distance_threshold=1 - AGREE / K_RUNS + 1e-6).fit_predict(distance)
+    clusters = {}
+    for i, lab in enumerate(labels):
+        clusters.setdefault(int(lab), []).append(i)
+    new_roots, events = [], []
+    for gi, members in enumerate(sorted(clusters.values(), key=min), 1):
+        if len(members) == 1:
+            new_roots.append(roots[members[0]])
+            continue
+        mset = set(members)
+        # Heading: the TaskNet cluster (any run) that best matches the consensus group.
+        best = max(((len(mset & set(g["members"])) / len(mset | set(g["members"])), -run["seed"], g["heading"])
+                    for run in runs for g in run["groups"] if len(g["members"]) > 1))
+        heading = best[2]
+        group = [roots[i] for i in members]
+        total = sum(len(r["statements"]) for r in group)
+        host = None
+        for r in sorted(group, key=lambda r: -len(r["statements"])):
+            if r.get("children") and (len(r["statements"]) >= DOMINANT_SHARE * total
+                                      or norm(r["heading"]) == norm(heading)):
+                host = r
+                break
+        if host is not None:
+            others = [r for r in group if r is not host]
+            node = {**host, "heading": heading, "children": host["children"] + others,
+                    "statements": host["statements"] + [it for r in others for it in r["statements"]]}
+            events.append({"type": "absorbed", "heading": heading, "host_was": host["heading"],
+                           "added": [r["heading"] for r in others]})
+        else:
+            node = {"root_id": f"h{rnd}:g{gi}", "heading": heading, "children": group,
+                    "statements": [it for r in group for it in r["statements"]]}
+            events.append({"type": "new_parent", "heading": heading,
+                           "children": [r["heading"] for r in group]})
+        new_roots.append(node)
+    check(new_roots, expected, f"hierarchy round {rnd}")
+    summary = {"round": rnd, "input_roots": n, "output_roots": len(new_roots),
+               "new_parents": sum(e["type"] == "new_parent" for e in events),
+               "absorbed_into_existing": sum(e["type"] == "absorbed" for e in events),
+               "run_overlaps": [r["overlaps"] for r in runs],
+               "run_multi_groups": [sum(len(g["members"]) > 1 for g in r["groups"]) for r in runs],
+               "run_attempts": [r["attempt"] for r in runs]}
+    write(OUT / f"hier{rnd}.json", {"summary": summary, "events": events, "runs": runs, "roots": new_roots})
+    return summary, events, new_roots
+
+
+def tree_stats(tree):
+    def depth(n):
+        return 1 + max((depth(c) for c in n.get("children", [])), default=0)
+    internal = []
+
+    def walk(n):
+        if n.get("children"):
+            internal.append(n)
+            for c in n["children"]:
+                walk(c)
+    for r in tree:
+        walk(r)
+    same = sum(1 for n in internal for c in n["children"] if norm(c["heading"]) == norm(n["heading"]))
+    dom = sum(1 for n in internal
+              if max(len(c["statements"]) for c in n["children"]) >= .9 * len(n["statements"]))
+    total = sum(len(r["statements"]) for r in tree)
+    biggest = max(tree, key=lambda r: len(r["statements"]))
+    return {"roots": len(tree), "max_depth": max(depth(r) for r in tree), "internal_nodes": len(internal),
+            "parent_child_same_heading": same, "one_child_ge_90pct": dom,
+            "largest_root": biggest["heading"],
+            "largest_root_share": round(len(biggest["statements"]) / total, 3)}
+
+
+def rounds_markdown(hier_log, all_events):
+    md = ["# Full-coverage rerun: hierarchy rounds", "",
+          "Each round sends all roots to TaskNet 3 times in shuffled order; roots grouped together "
+          "in at least 2 of 3 runs share a parent. \"Absorbed\" means the roots joined an existing "
+          "parent instead of adding a level.", ""]
+    for s, events in zip(hier_log, all_events):
+        md += [f"## Round {s['round']}: {s['input_roots']} roots → {s['output_roots']}", ""]
+        if not events:
+            md += ["No consensus groups; stopped.", ""]
+        for e in events:
+            if e["type"] == "new_parent":
+                md.append(f"**{e['heading']}** (new parent)")
+                md += [f"- {c}" for c in e["children"]]
+            else:
+                md.append(f"**{e['heading']}** (absorbed into existing parent \"{e['host_was']}\")")
+                md += [f"- + {c}" for c in e["added"]]
+            md.append("")
+    return "\n".join(md) + "\n"
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    rows, added, expected = initial_rows()
+    postings_all = len({k[:2] for k in expected})
+    start = {"stage1_rows": len(rows), "added_tree_nodes": added,
+             "occurrences": sum(expected.values()), "postings": postings_all}
+    print(json.dumps(start), flush=True)
+    rows, flat_log = flat_stage(rows, expected)
+    write(OUT / "flat_stable.json", {"summary": flat_log, "rows": rows})
+    roots = [{**r, "root_id": r["row_id"]} for r in rows]
+    hier_log, all_events = [], []
+    for rnd in range(1, MAX_HIER_ROUNDS + 1):
+        summary, events, roots = hier_round(rnd, roots, expected)
+        hier_log.append(summary)
+        all_events.append(events)
+        print(json.dumps({"hier": summary, "ledger": round(ledger(), 4)}), flush=True)
+        (OUT / "ROUNDS.md").write_text(rounds_markdown(hier_log, all_events))
+        if not events:
+            break
+    final = {"source": "tree_root_prompt_confirmed_200.json", **start,
+             "occurrences_validated_every_round": True,
+             "flat_rounds": flat_log, "hierarchy_rounds": hier_log,
+             "stopped_on_zero_change_round": not all_events[-1],
+             "tree_stats": tree_stats(roots), "ledger_cost": round(ledger(), 6)}
+    write(OUT / "tree.json", {"summary": final, "tree": {"heading": "Software Developers", "children": roots}})
+    print(json.dumps(final), flush=True)
+
+
+if __name__ == "__main__":
+    main()
