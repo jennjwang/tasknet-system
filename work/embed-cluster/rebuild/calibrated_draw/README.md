@@ -169,6 +169,15 @@ to the effective target (sector = profile stock).
 
 Outputs: `/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/{sdev_15-1252,hr_13-1071}/{hc_full,hc_full_sal}/` (occ_pull layout + `calib_<y>.json`).
 
+## Seniority: reported, not targeted (owner decision 2026-12-16)
+
+Revelio's posting seniority is not stable across years. In Software Developers, the same titles moved up a level between 2021 and 2026:
+"senior software engineer" was 53% level 2 / 41% level 3 in 2021 and 0% / 100% in 2026 (same for sr / lead / staff / senior developer),
+while its median required experience (`rule_years`, from the text) stayed at 5 years. Holding each title's 2021 labels, 2026 would be
+63% level 2 / 22% level 3 (2021 actual 66% / 20%; 2026 actual 37% / 48%). Targeting it to the profile stock would push senior postings
+to "junior", so `hc_full` has no seniority target. Required years show modest real upskilling (Software Developers mean 5.2 → 5.8, 8+ years
+19% → 27%; HR 3.1 → 3.6) and stay a reported covariate: they exist only for fetched texts and have no worker-side counterpart.
+
 ## Salaried postings only (`--salaried`)
 
 The frame flags each distinct text with `salary_posted`: some copy has an employer-posted salary (`salary_predicted` false/0 and `salary`
