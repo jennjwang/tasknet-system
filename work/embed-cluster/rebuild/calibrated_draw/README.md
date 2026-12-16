@@ -154,6 +154,21 @@ for some occupations (33-9093 postings are mostly private security firms, not TS
 `eval/SOC_CODING_REVIEW.md` (task check only as a light filter). Systematic PPS is sensitive to tiny weight changes, so any code change to the
 raking changes which postings are drawn (not their distribution); redraws reuse already-fetched texts (`bodies --force`).
 
+## Final samples (deterministic queries, 2026-12-16)
+
+Frame queries are deterministic (no `ANY_VALUE`; two pulls of HR 2021 were identical), so these replace the numbers above, which came from
+earlier non-deterministic pulls. All draws: n = 12,000 per year, texts sha1-verified, files match the draw, raking converged. Gaps are max pp
+to the effective target (sector = profile stock).
+
+| sample | frame after near-dedupe 2021 / 2026 | employers | sector | state | employer size | Kish deff | freed |
+|---|---|---|---|---|---|---|---|
+| sdev `hc_full` | 162,787 / 270,978 | 6,112 / 6,300 | 0.01 / 0.01 | 0.32 / 0.18 | 0.09 / 0.12 | 3.6 / 5.2 | — |
+| sdev `hc_full_sal` (salaried 18.3% / 30.3% of texts) | 31,787 / 84,692 | 5,439 / 5,621 | 0.01 / 0.00 | 0.26 / 0.15 | 0.02 / 0.19 | 2.0 / 3.4 | 2021 size 10k+ |
+| HR `hc_full` | 90,174 / 99,988 | 8,121 / 8,514 | 0.01 / 0.01 | 0.17 / 0.51 | 0.29 / 0.19 | 2.4 / 2.7 | — |
+| HR `hc_full_sal` (salaried 40.2% / 41.8%) | 37,403 / 43,722 | 7,354 / 7,493 | 0.01 / 0.01 | 0.22 / 0.18 | 0.07 / 0.14 | 1.9 / 2.1 | — |
+
+Outputs: `/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/{sdev_15-1252,hr_13-1071}/{hc_full,hc_full_sal}/` (occ_pull layout + `calib_<y>.json`).
+
 ## Salaried postings only (`--salaried`)
 
 The frame flags each distinct text with `salary_posted`: some copy has an employer-posted salary (`salary_predicted` false/0 and `salary`
