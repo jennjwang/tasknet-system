@@ -380,6 +380,9 @@ def main():
     ap.add_argument("--preset", choices=["hc_full", "none"], default="hc_full",
                     help="hc_full (default; owner's choice 2026-12-15) = --base headcount --cap 0.02 --sector-target profiles --size-target --name hc_full, "
                     "falling back per year to postings base + OEWS sector when profile coverage < MIN_PROFILE_COVER; none = use the flags as given")
+    ap.add_argument("--reps", type=int, default=1, help="R > 1: also draw R independent samples of the same design (rep 0 = the main draw; "
+                    "reps 1.. re-hash the stratification order) -> reps_<name>_<y>.parquet (rep, id, pool_rank) + reps_pool_<name>_<y>.parquet "
+                    "(frame rows drawn in any rep, with cells, w, pi)")
     ap.add_argument("--salaried", action="store_true", help="frame = only postings with an employer-posted salary (frame column salary_posted); "
                     "outputs get the suffix _sal")
     a = ap.parse_args(); out = a.out.rstrip("/")
@@ -451,6 +454,18 @@ def main():
         d["pool_rank"] = d.id.map(lambda i: hashlib.sha1(f"calibrank:{a.seed}:{y}:{i}".encode()).hexdigest()).rank(method="first").astype(int) - 1
         d = d.sort_values("pool_rank"); d["year"] = y
         d.to_parquet(f"{out}/draw_{sfx}{y}.parquet", index=False)
+        if a.reps > 1:   # independent replicate samples of the same calibrated design (same weights, fresh systematic order + start)
+            Rp = [pd.DataFrame({"rep": 0, "id": d.id.values, "pool_rank": d.pool_rank.values})]
+            emp_s = f.employer.astype(str).values
+            for r in range(1, a.reps):
+                hr = f.id.map(lambda i: hashlib.sha1(f"rep:{a.seed}:{r}:{y}:{i}".encode()).hexdigest()).values
+                sr = systematic_pps(f.pi.values, np.lexsort((hr, f.tier.values, f.state_c.values, emp_s, f.sector.values)), f"calib:{a.seed}:{y}:rep{r}")
+                ids = f.id.values[sr]
+                pr = pd.Series(ids).map(lambda i: hashlib.sha1(f"calibrank:{a.seed}:{y}:rep{r}:{i}".encode()).hexdigest()).rank(method="first").astype(int) - 1
+                Rp.append(pd.DataFrame({"rep": r, "id": ids, "pool_rank": pr.values}))
+            Rp = pd.concat(Rp, ignore_index=True); Rp.to_parquet(f"{out}/reps_{sfx}{y}.parquet", index=False)
+            f[f.id.isin(set(Rp.id))].drop(columns=["pool_rank"], errors="ignore").to_parquet(f"{out}/reps_pool_{sfx}{y}.parquet", index=False)
+            print(f"{y}: {a.reps} samples of {n:,}: {Rp.id.nunique():,} distinct postings ({100 * Rp.id.nunique() / len(f):.0f}% of the deduped frame)", flush=True)
         old = old_rule(frame.reset_index(drop=True), y, n)
         old = old.assign(sector=old.naics.map(sector_of).map(lambda s: s if s in sect else ("unknown" if s is None else s) + FREE),
                          state_c=old.state.where(old.state.isin(T["state"]), "other" + FREE))
