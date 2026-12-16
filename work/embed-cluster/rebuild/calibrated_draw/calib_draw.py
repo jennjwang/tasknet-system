@@ -1,0 +1,332 @@
+"""Calibrated draw of one occupation's postings (2026-12-15). LOCAL STEP, light (pandas on a few hundred thousand metadata rows; no models, no
+Redivis): reads <out>/frame_<year>.parquet written by `calib_pull.py frame`, writes <out>/draw_<year>.parquet, <out>/targets_<year>.json,
+<out>/balance_<year>.json and <out>/BALANCE.md. Then `calib_pull.py bodies` fetches the drawn texts.
+
+Why: occ_pull.py takes one posting per employer, so every employer counts the same and the sample represents employers, not the occupation's
+workers. The postings literature (Hershbein & Kahn; Carnevale et al. 2014; OECD 2021/2024; Turrell et al.; NBER w35697) checks postings against
+official employment (OEWS) on industry, geography and establishment size. Here the frame is calibrated to the occupation's OEWS employment and
+the draw is self-weighting, so downstream counts (posting floors, coverage) need no weights.
+
+Steps, per year:
+  1 near-duplicates: postings with the same employer, normalised title, state and metro posted within NEAR_DAYS of the previous one are one
+    posting (Burning Glass's dedup rule: same employer, title and location within 60 days); the one with the smallest hash is kept.
+  2 cells: OEWS sector from the company's NAICS (Revelio individual_company_ref, posting company then ultimate parent); state (50 + DC);
+    metro-size tier (large metro / other metro / non-metro) when the OEWS metro file is in the cache. Values with no OEWS target (missing
+    NAICS, missing state, unmatched metro, a suppressed OEWS cell) are FREE: they keep their frame share and are not calibrated.
+  3 capped raking: weights start at 1 per posting and are raked (iterative proportional fitting) to the OEWS shares of every margin; after
+    each sweep, employers whose expected draw n*w/sum(w) exceeds CAP*n are scaled down to the cap and rows are capped at inclusion
+    probability 1; repeat until margins are within TOL and the caps hold (or MAX_ITER; the residuals are reported either way).
+  4 systematic PPS draw of exactly n rows with inclusion probability pi = n*w/sum(w), rows ordered by sector, state, tier, employer, hash
+    (implicit stratification: every sector x state cell gets its expected count +-1). pool_rank is a fresh random order of the drawn rows,
+    so any prefix (e.g. the first 1000) is a random subsample of a calibrated sample.
+  5 report: OEWS target vs frame vs calibrated draw vs occ_pull's one-per-employer rule replayed on the same frame, per margin (share
+    differences in pp and standardised differences); plus seniority, remote, staffing, employer concentration and the Kish design effect.
+
+python calib_draw.py <out dir> [--n 12000] [--cap 0.01] [--years 2021,2026] [--oews DIR] [--large-metro 1000000] [--seed 0]
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+
+import numpy as np
+import pandas as pd
+
+OEWS_DIR = "/Users/jenniferwang/PhD/tasknet/onet/cache/population"
+NEAR_DAYS = 60
+TOL = 1e-4          # max |weighted share - target| on every margin at convergence
+MAX_ITER = 1000
+FREE = "_free"      # suffix of categories with no OEWS target
+
+STATE_ABBR = {
+    "Alabama": "AL", "Alaska": "AK", "Arizona": "AZ", "Arkansas": "AR", "California": "CA", "Colorado": "CO", "Connecticut": "CT",
+    "Delaware": "DE", "District of Columbia": "DC", "Florida": "FL", "Georgia": "GA", "Hawaii": "HI", "Idaho": "ID", "Illinois": "IL",
+    "Indiana": "IN", "Iowa": "IA", "Kansas": "KS", "Kentucky": "KY", "Louisiana": "LA", "Maine": "ME", "Maryland": "MD",
+    "Massachusetts": "MA", "Michigan": "MI", "Minnesota": "MN", "Mississippi": "MS", "Missouri": "MO", "Montana": "MT", "Nebraska": "NE",
+    "Nevada": "NV", "New Hampshire": "NH", "New Jersey": "NJ", "New Mexico": "NM", "New York": "NY", "North Carolina": "NC",
+    "North Dakota": "ND", "Ohio": "OH", "Oklahoma": "OK", "Oregon": "OR", "Pennsylvania": "PA", "Rhode Island": "RI",
+    "South Carolina": "SC", "South Dakota": "SD", "Tennessee": "TN", "Texas": "TX", "Utah": "UT", "Vermont": "VT", "Virginia": "VA",
+    "Washington": "WA", "West Virginia": "WV", "Wisconsin": "WI", "Wyoming": "WY"}
+SECTOR_OF_2D = {"31": "31-33", "32": "31-33", "33": "31-33", "44": "44-45", "45": "44-45", "48": "48-49", "49": "48-49",
+                "92": "99"}   # OEWS puts public administration (NAICS 92) in its government sector 99
+
+
+# ---------------------------------------------------------------- OEWS targets
+def _num(s: pd.Series) -> pd.Series:
+    return pd.to_numeric(s.astype(str).str.replace(",", ""), errors="coerce")   # '**' / '#' (suppressed) -> NaN
+
+
+def release_for(year: int, root: str) -> int:
+    """The OEWS May release matched to a posting year: that year's if cached, else the latest earlier one, else the earliest cached."""
+    have = sorted(int(m.group(1)) for d in os.listdir(root) if (m := re.fullmatch(r"oesm(\d\d)nat", d)))
+    if not have: sys.exit(f"STOP: no oesm??nat in {root}")
+    yy = year % 100
+    return yy if yy in have else max([h for h in have if h < yy], default=have[0])
+
+
+def _xlsx(root: str, yy: int, sub: str, pattern: str) -> str | None:
+    f = sorted(glob.glob(f"{root}/oesm{yy:02d}{sub}/{pattern}"))
+    return f[0] if f else None
+
+
+def oews_targets(soc: str, year: int, root: str, large_metro: int) -> dict:
+    yy = release_for(year, root); out = {"release": f"May 20{yy:02d}", "soc": soc, "notes": []}
+    if yy != year % 100: out["notes"].append(f"no May {year} OEWS in the cache; using May 20{yy:02d}")
+    nat = pd.read_excel(_xlsx(root, yy, "nat", "national_M*_dl.xlsx"), dtype=str)
+    occ = nat[nat.OCC_CODE == soc]
+    if occ.empty: sys.exit(f"STOP: {soc} not in the national OEWS file")
+    national = float(_num(occ.TOT_EMP).iloc[0]); out["national_emp"] = national
+    # sector (national industry-specific, NAICS sector level)
+    f = _xlsx(root, yy, "in4", "natsector_M*_dl.xlsx")
+    s = pd.read_excel(f, dtype=str); s = s[(s.OCC_CODE == soc) & (s.I_GROUP == "sector")].copy(); s["emp"] = _num(s.TOT_EMP)
+    sup = s[s.emp.isna()].NAICS.tolist(); s = s.dropna(subset=["emp"])
+    out["sector"] = (s.groupby("NAICS").emp.sum() / s.emp.sum()).round(6).to_dict()
+    out["sector_titles"] = dict(zip(s.NAICS, s.NAICS_TITLE))
+    if sup: out["notes"].append(f"sector suppressed in OEWS (kept at frame share): {sup}")
+    # state (50 + DC)
+    st = pd.read_excel(_xlsx(root, yy, "st", "state_M*_dl.xlsx"), dtype=str)
+    st = st[(st.OCC_CODE == soc) & (st.AREA_TITLE.isin(STATE_ABBR))].copy(); st["emp"] = _num(st.TOT_EMP)
+    sup = st[st.emp.isna()].AREA_TITLE.tolist(); st = st.dropna(subset=["emp"])
+    out["state"] = (st.set_index("AREA_TITLE").emp / st.emp.sum()).round(6).to_dict()
+    if sup: out["notes"].append(f"state suppressed in OEWS (kept at frame share): {sup}")
+    # metro-size tier, only if the metro file is cached (BLS refuses scripted downloads: get oesm??ma.zip in a browser, unzip into the cache)
+    mf = _xlsx(root, yy, "ma", "MSA_M*_dl.xlsx")
+    if mf is None:
+        out["notes"].append(f"no OEWS metro file (oesm{yy:02d}ma/MSA_M20{yy:02d}_dl.xlsx): metro tier not calibrated, reported only")
+        return out
+    m = pd.concat([pd.read_excel(f, dtype=str) for f in sorted(glob.glob(f"{root}/oesm{yy:02d}ma/*_M*_dl.xlsx"))
+                   if os.path.basename(f).split("_")[0] in ("MSA", "BOS")])
+    tot = m[m.OCC_CODE == "00-0000"].assign(all_emp=lambda d: _num(d.TOT_EMP)).set_index("AREA").all_emp
+    o = m[m.OCC_CODE == soc].assign(emp=lambda d: _num(d.TOT_EMP)).drop_duplicates("AREA").set_index("AREA")
+    msa = m[(m.AREA_TYPE == "4") & (m.OCC_CODE == "00-0000")].drop_duplicates("AREA")
+    large = set(msa.AREA[msa.AREA.map(tot) >= large_metro])
+    o["tier"] = np.where(o.AREA_TYPE == "6", "nonmetro", np.where(o.index.isin(large), "large_metro", "other_metro"))
+    obs = o.groupby("tier").emp.sum()
+    if o.loc[o.tier == "large_metro", "emp"].isna().any(): out["notes"].append("a large metro is suppressed for this occupation: tier shares are approximate")
+    rest = national - obs.get("large_metro", 0.0)   # suppressed small areas: split the remainder by the observed other/nonmetro ratio
+    om, nm = obs.get("other_metro", 0.0), obs.get("nonmetro", 0.0)
+    tiers = {"large_metro": obs.get("large_metro", 0.0), "other_metro": rest * om / (om + nm), "nonmetro": rest * nm / (om + nm)}
+    out["tier"] = {k: round(v / national, 6) for k, v in tiers.items()}
+    out["msa_index"] = [{"area": a, "title": t, "tier": "large_metro" if a in large else "other_metro"} for a, t in zip(msa.AREA, msa.AREA_TITLE)]
+    out["notes"].append(f"metro tiers: large = MSA with >= {large_metro:,} total employment ({len(large)} MSAs)")
+    return out
+
+
+# ---------------------------------------------------------------- frame cells
+def sector_of(naics) -> str | None:
+    if naics is None or (isinstance(naics, float) and np.isnan(naics)): return None
+    d = re.sub(r"\D", "", str(naics).split(".")[0])[:2]
+    return SECTOR_OF_2D.get(d, d) if len(d) == 2 else None
+
+
+def metro_tier(df: pd.DataFrame, msa_index: list[dict] | None) -> pd.Series:
+    """Revelio metro_area ('hartford metropolitan area', 'indiana nonmetropolitan area', 'empty') -> OEWS tier, by principal-city name + state."""
+    m = df.metro.fillna("empty").astype(str).str.strip().str.lower()
+    tier = pd.Series("unknown" + FREE, index=df.index)
+    tier[m.str.contains("nonmetropolitan")] = "nonmetro"
+    if msa_index is None:
+        tier[m.str.contains(" metropolitan area") & ~m.str.contains("nonmetropolitan")] = "metro_unsized" + FREE
+        return tier
+    idx: dict[str, list[tuple[set, str]]] = {}
+    for a in msa_index:
+        cities, _, sts = a["title"].rpartition(", ")
+        for c in cities.split("-"):
+            idx.setdefault(c.strip().lower().replace(".", ""), []).append((set(sts.split("-")), a["tier"]))
+    abbr = df.state.map(STATE_ABBR)
+    looked: dict[tuple, str] = {}
+    for i in df.index[m.str.endswith(" metropolitan area") & ~m.str.contains("nonmetropolitan")]:
+        name = m[i][: -len(" metropolitan area")].replace(".", "").strip(); key = (name, abbr[i])
+        if key not in looked:
+            hit = "metro_unmatched" + FREE
+            for v in (name, name.removesuffix(" city"), name.removesuffix(" dc").removesuffix(" d c")):
+                c = idx.get(v.strip())
+                if c:
+                    same = [t for s, t in c if key[1] in s]; hit = (same or [c[0][1]])[0]; break
+            looked[key] = hit
+        tier[i] = looked[key]
+    return tier
+
+
+def near_dedupe(f: pd.DataFrame) -> pd.DataFrame:
+    t = f.title_raw.fillna("").str.lower().str.replace(r"[^a-z0-9]+", " ", regex=True).str.strip()
+    f = f.assign(_k=f.employer.astype(str) + "|" + t + "|" + f.state.fillna("") + "|" + f.metro.fillna(""),
+                 _d=pd.to_datetime(f.post_date)).sort_values(["_k", "_d", "h"])
+    new = (f._k != f._k.shift()) | ((f._d - f._d.shift()).dt.days > NEAR_DAYS)
+    f["near_group"] = new.cumsum()
+    f["n_near"] = f.groupby("near_group").id.transform("size")
+    return f.sort_values(["near_group", "h"]).drop_duplicates("near_group").drop(columns=["_k", "_d"])
+
+
+# ---------------------------------------------------------------- raking + draw
+def rake(cells: pd.DataFrame, margins: dict[str, dict[str, float]], employer: pd.Series, n: int, cap: float,
+         tol: float = TOL, max_iter: int = MAX_ITER) -> tuple[np.ndarray, dict]:
+    """Capped raking. margins: column -> {category: target share}; categories not in a margin's dict are free (kept at their current mass).
+    Returns weights w (sum = number of rows) and diagnostics. Inclusion probability is n*w/sum(w)."""
+    N = len(cells); w = np.ones(N); cap_n = max(cap * n, 1.0)
+    fac = {}
+    for col, tgt in margins.items():
+        codes, cats = pd.factorize(cells[col], sort=True)
+        present = np.array([c in tgt for c in cats])
+        share = np.array([tgt.get(c, 0.0) for c in cats]); dropped = sum(v for k, v in tgt.items() if k not in set(cats))
+        if present.any(): share = np.where(present, share / share[present].sum(), 0.0)
+        fac[col] = (codes, cats, present, share, dropped)
+    emp, _ = pd.factorize(employer)
+    hist = []
+    for it in range(1, max_iter + 1):
+        for col, (codes, cats, present, share, _) in fac.items():
+            tot = np.bincount(codes, w, minlength=len(cats)); free = tot[~present].sum()
+            ratio = np.where(present & (tot > 0), share * (w.sum() - free) / np.where(tot > 0, tot, 1), 1.0)
+            w *= ratio[codes]
+        pi = n * w / w.sum(); e = np.bincount(emp, pi)
+        w *= np.where(e > cap_n, cap_n / np.maximum(e, 1e-12), 1.0)[emp]
+        pi = n * w / w.sum(); w = np.where(pi > 1, w / pi, w)
+        dev = margin_dev(fac, w); pi = n * w / w.sum()
+        emax = np.bincount(emp, pi).max(); hist.append(dev)
+        if dev < tol and emax <= cap_n * (1 + 1e-3) and pi.max() <= 1 + 1e-9: break
+    w *= N / w.sum(); pi = n * w / w.sum()
+    diag = {"iterations": it, "converged": bool(dev < tol and emax <= cap_n * (1 + 1e-3)), "max_margin_dev": float(dev),
+            "max_employer_expected": float(np.bincount(emp, pi).max()), "employer_cap": cap_n, "max_pi": float(pi.max()),
+            "kish_deff": float(N * (w ** 2).sum() / w.sum() ** 2),
+            "target_mass_without_frame_rows": {c: round(v[4], 6) for c, v in fac.items() if v[4] > 0}}
+    return w, diag
+
+
+def margin_dev(fac, w) -> float:
+    d = 0.0
+    for codes, cats, present, share, _ in fac.values():
+        tot = np.bincount(codes, w, minlength=len(cats)); t = tot[present].sum()
+        if t > 0: d = max(d, float(np.abs(tot[present] / t - share[present]).max()))
+    return d
+
+
+def unit(seed: str) -> float:
+    return int(hashlib.sha1(seed.encode()).hexdigest()[:13], 16) / 16 ** 13
+
+
+def systematic_pps(pi: np.ndarray, order: np.ndarray, seed: str) -> np.ndarray:
+    """Exactly round(sum(pi)) distinct rows (pi <= 1), probability pi each, in the given order (implicit stratification)."""
+    cum = np.cumsum(pi[order]); n = int(round(cum[-1]))
+    pts = unit(seed) + np.arange(n)
+    pos = np.searchsorted(cum, np.minimum(pts, cum[-1] - 1e-12), side="right")
+    sel = order[pos]
+    assert len(np.unique(sel)) == n, "systematic draw repeated a row (pi > 1?)"
+    return sel
+
+
+def old_rule(frame: pd.DataFrame, year: int, n: int) -> pd.DataFrame:
+    """occ_pull.py's draw replayed on the frame: rank texts by sha1('us<y>emp'||id), first text per employer, first n employers."""
+    h = frame.id.map(lambda i: hashlib.sha1(f"us{year}emp{i}".encode()).hexdigest())
+    f = frame.assign(_h=h).sort_values("_h")
+    return f.drop_duplicates("employer").head(n).drop(columns="_h")
+
+
+# ---------------------------------------------------------------- report
+def shares(s: pd.Series, w=None) -> pd.Series:
+    w = np.ones(len(s)) if w is None else np.asarray(w)
+    return pd.Series(w, index=s.index).groupby(s.values).sum() / w.sum()
+
+
+def balance(margins, frame, draw, old, w) -> dict:
+    out = {}
+    for col, tgt in margins.items():
+        cats = sorted(set(tgt) | set(frame[col]))
+        fr, fw, dr, ol = (shares(frame[col]), shares(frame[col], w), shares(draw[col]), shares(old[col]))
+        rows = []
+        for c in cats:
+            t = tgt.get(c)
+            def sd(p): return None if t is None or t <= 0 or t >= 1 else round((p - t) / np.sqrt(t * (1 - t)), 3)
+            rows.append({"cat": c, "oews": t, "frame": round(fr.get(c, 0.0), 5), "frame_weighted": round(fw.get(c, 0.0), 5),
+                         "draw": round(dr.get(c, 0.0), 5), "one_per_employer": round(ol.get(c, 0.0), 5),
+                         "sd_draw": sd(dr.get(c, 0.0)), "sd_one_per_employer": sd(ol.get(c, 0.0))})
+        def worst(k):
+            # compare on targeted categories, renormalised to the non-free mass (free categories are not calibrated by design)
+            tc = [r for r in rows if r["oews"] is not None]; m = sum(r[k] for r in tc)
+            return round(100 * max(abs(r[k] / m - r["oews"]) for r in tc), 2) if tc and m > 0 else None
+        out[col] = {"rows": rows, "max_pp_frame": worst("frame"), "max_pp_draw": worst("draw"), "max_pp_one_per_employer": worst("one_per_employer"),
+                    "free_share_frame": round(sum(r["frame"] for r in rows if r["oews"] is None), 4)}
+    return out
+
+
+def described(df: pd.DataFrame) -> dict:
+    e = df.employer.value_counts(normalize=True)
+    sen = pd.to_numeric(df.seniority, errors="coerce")
+    return {"n": int(len(df)), "employers": int(df.employer.nunique()), "top_employer_share": round(float(e.iloc[0]), 4),
+            "top_employer": str(e.index[0]), "hhi": round(float((e ** 2).sum()), 5),
+            "seniority": {str(int(k)): round(v, 4) for k, v in sen.value_counts(normalize=True).sort_index().items()},
+            "remote": {str(k): round(v, 4) for k, v in df.remote.fillna("missing").value_counts(normalize=True).items()},
+            "staffing_share": round(float(df.staffing.fillna(False).astype(bool).mean()), 4),
+            "naics_missing": round(float(df.naics.isna().mean()), 4), "state_missing": round(float((~df.state.isin(STATE_ABBR)).mean()), 4)}
+
+
+def md_table(col, b, titles=None, top=25) -> str:
+    rows = sorted(b["rows"], key=lambda r: -(r["oews"] or 0))[:top]
+    h = f"\n#### {col}: max |share − OEWS| frame {b['max_pp_frame']}pp → calibrated draw {b['max_pp_draw']}pp (one-per-employer rule {b['max_pp_one_per_employer']}pp); free share {b['free_share_frame']}\n\n"
+    h += "| category | OEWS | frame | calibrated draw | one per employer | sd draw | sd one-per-employer |\n|---|---|---|---|---|---|---|\n"
+    for r in rows:
+        name = r["cat"] + (f" {titles[r['cat']][:40]}" if titles and r["cat"] in titles else "")
+        f = lambda v: "—" if v is None else f"{100 * v:.1f}%"
+        h += f"| {name} | {f(r['oews'])} | {f(r['frame'])} | {f(r['draw'])} | {f(r['one_per_employer'])} | {r['sd_draw']} | {r['sd_one_per_employer']} |\n"
+    return h
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out"); ap.add_argument("--n", type=int, default=12000); ap.add_argument("--cap", type=float, default=0.01)
+    ap.add_argument("--years", default="2021,2026"); ap.add_argument("--oews", default=OEWS_DIR)
+    ap.add_argument("--large-metro", type=int, default=1_000_000); ap.add_argument("--seed", default="0")
+    ap.add_argument("--no-near-dedupe", action="store_true"); ap.add_argument("--force", action="store_true")
+    a = ap.parse_args(); out = a.out.rstrip("/"); md = [f"# Calibrated draw — balance report\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, seed {a.seed}\n"]
+    for y in [int(v) for v in a.years.split(",")]:
+        if os.path.exists(f"{out}/draw_{y}.parquet") and not a.force: print(f"{y}: draw exists (use --force)"); continue
+        frame = pd.read_parquet(f"{out}/frame_{y}.parquet")
+        soc = str(frame.onet_code.dropna().iloc[0])[:7]
+        T = oews_targets(soc, y, a.oews, a.large_metro); n0 = len(frame)
+        f = frame if a.no_near_dedupe else near_dedupe(frame)
+        f = f.reset_index(drop=True)
+        f["sector"] = f.naics.map(sector_of).map(lambda s: s if s in T["sector"] else ("unknown" if s is None else s) + FREE)
+        f["state_c"] = f.state.where(f.state.isin(T["state"]), "other" + FREE)
+        f["tier"] = metro_tier(f, T.get("msa_index"))
+        margins = {"sector": T["sector"], "state_c": T["state"]}
+        if "tier" in T: margins["tier"] = T["tier"]
+        w, diag = rake(f, margins, f.employer, a.n, a.cap)
+        f["w"] = w; f["pi"] = a.n * w / w.sum()
+        order = np.lexsort((f.h.values, f.employer.astype(str).values, f.tier.values, f.state_c.values, f.sector.values))
+        sel = systematic_pps(f.pi.values, order, f"calib:{a.seed}:{y}")
+        d = f.iloc[sel].copy()
+        d["pool_rank"] = d.id.map(lambda i: hashlib.sha1(f"calibrank:{a.seed}:{y}:{i}".encode()).hexdigest()).rank(method="first").astype(int) - 1
+        d = d.sort_values("pool_rank"); d["year"] = y
+        d.to_parquet(f"{out}/draw_{y}.parquet", index=False)
+        old = old_rule(frame.reset_index(drop=True), y, a.n)
+        old = old.assign(sector=old.naics.map(sector_of).map(lambda s: s if s in T["sector"] else ("unknown" if s is None else s) + FREE),
+                         state_c=old.state.where(old.state.isin(T["state"]), "other" + FREE))
+        old["tier"] = metro_tier(old, T.get("msa_index"))
+        report = {"year": y, "soc": soc, "oews": {k: v for k, v in T.items() if k != "msa_index"}, "frame_texts": n0, "after_near_dedupe": len(f),
+                  "rake": diag, "balance": balance(margins | ({} if "tier" in T else {"tier": {}}), f, d, old, w),
+                  "described": {"frame": described(f), "draw": described(d), "one_per_employer": described(old)}}
+        json.dump({k: v for k, v in T.items()}, open(f"{out}/targets_{y}.json", "w"), indent=1)
+        json.dump(report, open(f"{out}/balance_{y}.json", "w"), indent=1, default=str)
+        print(f"{y}: frame {n0} → {len(f)} after near-dedupe; drew {len(d)} from {d.employer.nunique()} employers; rake {diag['iterations']} it, "
+              f"max margin dev {diag['max_margin_dev']:.2e}, deff {diag['kish_deff']:.2f}, converged {diag['converged']}")
+    for fn in sorted(glob.glob(f"{out}/balance_*.json")):
+        R = json.load(open(fn)); T = R["oews"]; diag = R["rake"]; D = R["described"]
+        md.append(f"\n## {R['year']} (OEWS {T['release']}, SOC {R['soc']})\n\nframe {R['frame_texts']:,} texts → {R['after_near_dedupe']:,} after near-dedupe; "
+                  f"drawn {D['draw']['n']:,} from {D['draw']['employers']:,} employers; raking {diag['iterations']} iterations, converged {diag['converged']}, "
+                  f"max margin deviation {diag['max_margin_dev']:.1e}, Kish deff {diag['kish_deff']:.2f}, largest employer expected "
+                  f"{diag['max_employer_expected']:.0f} (cap {diag['employer_cap']:.0f})\n\n")
+        for nt in T["notes"]: md.append(f"- {nt}\n")
+        for col, b in R["balance"].items():
+            md.append(md_table(col, b, T["sector_titles"] if col == "sector" else None))
+        md.append("\n#### described (no official benchmark)\n\n| | frame | calibrated draw | one per employer |\n|---|---|---|---|\n")
+        for k in ("n", "employers", "top_employer", "top_employer_share", "hhi", "staffing_share", "naics_missing", "state_missing", "seniority", "remote"):
+            md.append(f"| {k} | {D['frame'][k]} | {D['draw'][k]} | {D['one_per_employer'][k]} |\n")
+    if len(md) > 1: open(f"{out}/BALANCE.md", "w").write("".join(md))
+
+
+if __name__ == "__main__":
+    main()
