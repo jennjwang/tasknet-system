@@ -178,10 +178,10 @@ def near_dedupe(f: pd.DataFrame) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- raking + draw
 def rake(cells: pd.DataFrame, margins: dict[str, dict[str, float]], employer: pd.Series, n: int, cap: float,
-         tol: float = TOL, max_iter: int = MAX_ITER) -> tuple[np.ndarray, dict]:
+         tol: float = TOL, max_iter: int = MAX_ITER, w0: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Capped raking. margins: column -> {category: target share}; categories not in a margin's dict are free (kept at their current mass).
     Returns weights w (sum = number of rows) and diagnostics. Inclusion probability is n*w/sum(w)."""
-    N = len(cells); w = np.ones(N); cap_n = max(cap * n, 1.0)
+    N = len(cells); w = np.ones(N) if w0 is None else np.asarray(w0, float) * N / np.sum(w0); cap_n = max(cap * n, 1.0)
     margins, freed = feasible(cells, margins, employer, n, cap_n)
     fac = {}
     for col, tgt in margins.items():
@@ -315,6 +315,37 @@ def md_table(col, b, titles=None, top=25) -> str:
     return h
 
 
+# ---------------------------------------------------------------- headcount (Revelio profiles: the occupation's employment stock)
+SIZE_BINS = [(0, "0 no profiles"), (1, "1-9"), (10, "10-99"), (100, "100-999"), (1000, "1k-9.9k"), (10000, "10k+")]
+
+
+def size_bin(h: float) -> str:
+    lab = SIZE_BINS[0][1]
+    for lo, name in SIZE_BINS[1:]:
+        if h >= lo: lab = name
+    return lab if h >= 1 else SIZE_BINS[0][1]
+
+
+def employer_headcount(frame: pd.DataFrame, hc: pd.DataFrame) -> pd.Series:
+    """employer (frame key) -> weighted profile headcount, summed over the distinct parent rcids (else rcids) the employer's postings carry."""
+    hc = hc[hc.parent_rcid.notna()]   # positions with no company match: unassignable, never mapped onto frame rows
+    H = hc.assign(parent_rcid=hc.parent_rcid.astype(str)).set_index("parent_rcid").w.astype(float)
+    k = frame.parent_rcid.where(frame.parent_rcid.notna(), frame.rcid)
+    pairs = pd.DataFrame({"employer": frame.employer.values, "key": k.values}).dropna().astype({"key": str}).drop_duplicates()
+    pairs["h"] = pairs.key.map(H).fillna(0.0)
+    return pairs.groupby("employer").h.sum()
+
+
+def profile_targets(hc: pd.DataFrame, cells: pd.DataFrame) -> dict:
+    w = cells.w.astype(float); sen = pd.to_numeric(cells.seniority, errors="coerce")
+    s = w[sen.notna()].groupby(sen[sen.notna()].astype(int).map(lambda v: f"s{v}")).sum()
+    hw = hc[hc.parent_rcid.notna()].w.astype(float); b = hw.groupby(hw.map(size_bin)).sum()
+    sec = cells.naics2.map(sector_of) if "naics2" in cells else pd.Series(None, index=cells.index)
+    z = w[sec.notna()].groupby(sec[sec.notna()]).sum()
+    return {"sen": (s / s.sum()).round(6).to_dict(), "sector": (z / z.sum()).round(6).to_dict() if len(z) else None, "emp_size": (b / b.sum()).round(6).to_dict(), "total_w": float(hc.w.astype(float).sum()),
+            "assigned_w": float(hw.sum())}
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -322,9 +353,19 @@ def main():
     ap.add_argument("--years", default="2021,2026"); ap.add_argument("--oews", default=OEWS_DIR)
     ap.add_argument("--large-metro", type=int, default=1_000_000); ap.add_argument("--seed", default="0")
     ap.add_argument("--no-near-dedupe", action="store_true"); ap.add_argument("--force", action="store_true")
-    a = ap.parse_args(); out = a.out.rstrip("/"); md = [f"# Calibrated draw — balance report\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, seed {a.seed}\n"]
+    ap.add_argument("--base", choices=["postings", "headcount"], default="postings",
+                    help="within-cell size measure: postings (each posting 1) or headcount (employer's profile headcount spread over its postings)")
+    ap.add_argument("--seniority", action="store_true", help="also rake postings' seniority to the profile stock's seniority shares")
+    ap.add_argument("--sector-target", choices=["oews", "profiles"], default="oews",
+                    help="oews: OEWS establishment-NAICS sector shares; profiles: the profile stock's firm-NAICS sector shares (same coding as the frame)")
+    ap.add_argument("--size-target", action="store_true", help="also rake to the profile stock's employer-size bins (software-developer headcount)")
+    ap.add_argument("--hc-floor", type=float, default=1.0, help="headcount given to employers with no profiles (one worker)")
+    ap.add_argument("--name", default="", help="output name: draw_<name>_<year>.parquet, balance_<name>_<year>.json, BALANCE_<name>.md")
+    a = ap.parse_args(); out = a.out.rstrip("/"); sfx = f"{a.name}_" if a.name else ""
+    md = [f"# Calibrated draw — balance report{' (' + a.name + ')' if a.name else ''}\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, "
+          f"base = {a.base}, sector target = {a.sector_target}, size targeted = {a.size_target}, seniority targeted = {a.seniority}, seed {a.seed}\n"]
     for y in [int(v) for v in a.years.split(",")]:
-        if os.path.exists(f"{out}/draw_{y}.parquet") and not a.force: print(f"{y}: draw exists (use --force)"); continue
+        if os.path.exists(f"{out}/draw_{sfx}{y}.parquet") and not a.force: print(f"{y}: draw exists (use --force)"); continue
         frame = plain(pd.read_parquet(f"{out}/frame_{y}.parquet"))
         soc = str(frame.onet_code.dropna().iloc[0])[:7]
         T = oews_targets(soc, y, a.oews, a.large_metro); n0 = len(frame)
@@ -335,40 +376,70 @@ def main():
         f["tier"] = metro_tier(f, T.get("msa_index"))
         margins = {"sector": T["sector"], "state_c": T["state"]}
         if "tier" in T: margins["tier"] = T["tier"]
-        w, diag = rake(f, margins, f.employer, a.n, a.cap)
-        f["w"] = w; f["pi"] = a.n * w / w.sum()
+        f["sen"] = pd.to_numeric(f.seniority, errors="coerce").map(lambda v: f"s{int(v)}" if v == v else "missing" + FREE)
+        hcf = f"{out}/headcount_{y}.parquet"; P = None; w0 = None; cover = None
+        if os.path.exists(hcf):
+            hc = plain(pd.read_parquet(hcf)); P = profile_targets(hc, plain(pd.read_parquet(f"{out}/headcount_cells_{y}.parquet")))
+            He = employer_headcount(f, hc); f["emp_h"] = f.employer.map(He).fillna(0.0); f["emp_size"] = f.emp_h.map(size_bin)
+            keys = set(f.parent_rcid.where(f.parent_rcid.notna(), f.rcid).dropna().astype(str))
+            cover = float(hc[hc.parent_rcid.notna() & hc.parent_rcid.astype(str).isin(keys)].w.sum() / P["assigned_w"])
+            if a.base == "headcount":
+                w0 = (np.maximum(f.emp_h, a.hc_floor) / f.groupby("employer").id.transform("size")).values
+            if a.seniority: margins["sen"] = P["sen"]
+            if a.size_target: margins["emp_size"] = P["emp_size"]
+            if a.sector_target == "profiles":
+                if not P.get("sector"): sys.exit("STOP: headcount_cells has no naics2: rerun calib_pull.py headcount --force")
+                margins["sector"] = P["sector"]
+        elif a.base == "headcount" or a.seniority or a.size_target or a.sector_target == "profiles":
+            sys.exit(f"STOP: {hcf} missing: run calib_pull.py headcount first")
+        w, diag = rake(f, margins, f.employer, a.n, a.cap, w0=w0)
+        f["w"] = w; f["pi"] = a.n * w / w.sum(); f["sector_oews"] = f["sector"]
         order = np.lexsort((f.h.values, f.tier.values, f.state_c.values, f.employer.astype(str).values, f.sector.values))
         sel = systematic_pps(f.pi.values, order, f"calib:{a.seed}:{y}")
         d = f.iloc[sel].copy()
         d["pool_rank"] = d.id.map(lambda i: hashlib.sha1(f"calibrank:{a.seed}:{y}:{i}".encode()).hexdigest()).rank(method="first").astype(int) - 1
         d = d.sort_values("pool_rank"); d["year"] = y
-        d.to_parquet(f"{out}/draw_{y}.parquet", index=False)
+        d.to_parquet(f"{out}/draw_{sfx}{y}.parquet", index=False)
         old = old_rule(frame.reset_index(drop=True), y, a.n)
         old = old.assign(sector=old.naics.map(sector_of).map(lambda s: s if s in T["sector"] else ("unknown" if s is None else s) + FREE),
                          state_c=old.state.where(old.state.isin(T["state"]), "other" + FREE))
         old["tier"] = metro_tier(old, T.get("msa_index"))
-        report = {"year": y, "soc": soc, "oews": {k: v for k, v in T.items() if k != "msa_index"}, "frame_texts": n0, "after_near_dedupe": len(f),
-                  "rake": diag, "balance": balance(margins | ({} if "tier" in T else {"tier": {}}), diag["effective_targets"], f, d, old, w),
+        old["sector_oews"] = old["sector"]
+        old["sen"] = pd.to_numeric(old.seniority, errors="coerce").map(lambda v: f"s{int(v)}" if v == v else "missing" + FREE)
+        shown = margins | ({} if "tier" in T else {"tier": {}}); eff = dict(diag["effective_targets"])
+        if P is not None:   # profile benchmarks, shown whether targeted or not
+            old["emp_size"] = old.employer.map(employer_headcount(frame, hc)).fillna(0.0).map(size_bin)
+            for k in ("sen", "emp_size"): shown[k] = P[k]; eff.setdefault(k, P[k])
+            if P.get("sector") and a.sector_target == "oews": shown["sector_profiles"] = P["sector"]; eff["sector_profiles"] = P["sector"]
+        if a.sector_target == "profiles": shown["sector_oews"] = T["sector"]; eff["sector_oews"] = T["sector"]
+        for k in ("sector_profiles",):
+            if k in shown: f[k] = f["sector"]; d[k] = d["sector"]; old[k] = old["sector"]
+        report = {"year": y, "soc": soc, "name": a.name, "base": a.base, "targeted": list(margins), "headcount_coverage": cover,
+                  "oews": {k: v for k, v in T.items() if k != "msa_index"}, "frame_texts": n0, "after_near_dedupe": len(f),
+                  "rake": diag, "balance": balance(shown, eff, f, d, old, w),
                   "described": {"frame": described(f), "draw": described(d), "one_per_employer": described(old)}}
-        json.dump({k: v for k, v in T.items()}, open(f"{out}/targets_{y}.json", "w"), indent=1)
-        json.dump(report, open(f"{out}/balance_{y}.json", "w"), indent=1, default=str)
+        json.dump({k: v for k, v in T.items()} | ({"profiles": P} if P else {}), open(f"{out}/targets_{sfx}{y}.json", "w"), indent=1)
+        json.dump(report, open(f"{out}/balance_{sfx}{y}.json", "w"), indent=1, default=str)
         print(f"{y}: frame {n0} → {len(f)} after near-dedupe; drew {len(d)} from {d.employer.nunique()} employers; rake {diag['iterations']} it, "
               f"max margin dev {diag['max_margin_dev']:.2e}, deff {diag['kish_deff']:.2f}, converged {diag['converged']}")
-    for fn in sorted(glob.glob(f"{out}/balance_*.json")):
+    for fn in sorted(f for f in glob.glob(f"{out}/balance_{sfx}*.json") if re.fullmatch(rf"balance_{re.escape(sfx)}\d{{4}}\.json", os.path.basename(f))):
         R = json.load(open(fn)); T = R["oews"]; diag = R["rake"]; D = R["described"]
         md.append(f"\n## {R['year']} (OEWS {T['release']}, SOC {R['soc']})\n\nframe {R['frame_texts']:,} texts → {R['after_near_dedupe']:,} after near-dedupe; "
                   f"drawn {D['draw']['n']:,} from {D['draw']['employers']:,} employers; raking {diag['iterations']} iterations, converged {diag['converged']}, "
                   f"max margin deviation {diag['max_margin_dev']:.1e}, Kish deff {diag['kish_deff']:.2f}, largest employer expected "
                   f"{diag['max_employer_expected']:.0f} (cap {diag['employer_cap']:.0f})\n\n")
         for nt in T["notes"]: md.append(f"- {nt}\n")
+        if R.get("headcount_coverage") is not None:
+            md.append(f"- employers posting in the window hold {100 * R['headcount_coverage']:.1f}% of the occupation's employer-matched profile headcount (Revelio positions, Jan 1)\n")
+        md.append(f"- calibrated margins: {', '.join(R.get('targeted', ['sector', 'state_c']))}; sen and emp_size targets are the profile stock (benchmark only unless listed)\n")
         for col, fr in diag.get("freed_for_capacity", {}).items():
             for x in fr: md.append(f"- freed for capacity: {col} {x['cat']} (OEWS {100 * x['oews_share']:.1f}%, needs {x['draws_asked']:.0f} draws, frame can give {x['frame_capacity']})\n")
         for col, b in R["balance"].items():
-            md.append(md_table(col, b, T["sector_titles"] if col == "sector" else None))
+            md.append(md_table(col, b, T["sector_titles"] if col.startswith("sector") else None))
         md.append("\n#### described (no official benchmark)\n\n| | frame | calibrated draw | one per employer |\n|---|---|---|---|\n")
         for k in ("n", "employers", "top_employer", "top_employer_share", "hhi", "staffing_share", "naics_missing", "state_missing", "seniority", "remote", "top10"):
             md.append(f"| {k} | {D['frame'][k]} | {D['draw'][k]} | {D['one_per_employer'][k]} |\n")
-    if len(md) > 1: open(f"{out}/BALANCE.md", "w").write("".join(md))
+    if len(md) > 1: open(f"{out}/BALANCE{'_' + a.name if a.name else ''}.md", "w").write("".join(md))
 
 
 if __name__ == "__main__":

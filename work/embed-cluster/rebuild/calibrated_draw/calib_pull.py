@@ -11,6 +11,12 @@ Redivis, free). Two subcommands, run in this order around calib_draw.py:
          rule-based seniority. Writes occ_pull.py's layout so occ_launch / occ_run use it unchanged: <out>/<year>_emp.parquet,
          <out>/<year>_meta.parquet, <out>/covariates.parquet (with naics, sector, tier, w, pi added), <out>/salaries.parquet.
 
+  headcount <out> <O*NET code> [--years 2021,2026]
+         The occupation's employment STOCK from Revelio profile positions (individual_position): US positions with the O*NET code active on
+         Jan 1 of each year (startdate <= date, no enddate or enddate > date), raw count and Revelio's sampling-weighted count (SUM(weight)).
+         Writes <out>/headcount_<year>.parquet (per ultimate parent rcid) and <out>/headcount_cells_<year>.parquet (per state x seniority x NAICS 2-digit).
+         Used by `calib_draw.py --base headcount` (employer base weights) and `--seniority` (seniority target).
+
 Nothing existing is overwritten (--force to redo a step). The Redivis token is read with dotenv_values and never printed.
 uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow python calib_pull.py frame <out> 15-1252.00
 """
@@ -25,6 +31,7 @@ import time
 import pandas as pd
 
 FULL = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.postings_cosmos_individual:19y0"
+POS = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.individual_position:8xgp"
 CREF = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.individual_company_ref:grsx"
 ENV = "/Users/jenniferwang/PhD/tasknet/onet/.env"
 SR_DIR = "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/recover"   # seniority_rule.py, as occ_pull.py
@@ -70,15 +77,31 @@ def do_frame(a):
               f"(from parent {(f.naics_from == 'parent').mean():.2%}) in {time.time() - t0:.0f}s", flush=True)
 
 
-def do_bodies(a):
+def do_headcount(a):
     R = redivis_client()
+    for y in a.years:
+        o, oc = f"{a.out}/headcount_{y}.parquet", f"{a.out}/headcount_cells_{y}.parquet"
+        if os.path.exists(o) and os.path.exists(oc) and not a.force: print(f"{y}: headcount exists"); continue
+        act = (f"onet_code='{a.soc}' AND country='United States' AND startdate <= '{y}-01-01' AND (enddate IS NULL OR enddate > '{y}-01-01')")
+        t0 = time.time()
+        E = R.query(f"""SELECT CAST(COALESCE(ultimate_parent_rcid, rcid) AS STRING) parent_rcid, ANY_VALUE(ultimate_parent_company_name) parent_name,
+              COUNT(*) n, SUM(weight) w, COUNT(DISTINCT user_id) users FROM `{POS}` WHERE {act} GROUP BY parent_rcid""").to_pandas_dataframe(progress=False)
+        C = R.query(f"""SELECT state, seniority, SUBSTR(naics_code, 1, 2) naics2, COUNT(*) n, SUM(weight) w FROM `{POS}` WHERE {act}
+              GROUP BY state, seniority, naics2""").to_pandas_dataframe(progress=False)
+        E.to_parquet(o, index=False); C.to_parquet(oc, index=False)
+        print(f"{a.soc} {y}: {len(E):,} employers, {E.n.sum():,.0f} positions ({E.users.sum():,.0f} users), weighted {E.w.sum():,.0f} in {time.time() - t0:.0f}s", flush=True)
+
+
+def do_bodies(a):
+    """--name <n>: reads draw_<n>_<year>.parquet and writes the occ_pull files into <out>/<n>/ (frames stay in <out>)."""
+    R = redivis_client(); src = a.out; dst = a.out + (f"/{a.name}" if a.name else ""); os.makedirs(dst, exist_ok=True); sfx = f"{a.name}_" if a.name else ""
     sys.path.insert(0, SR_DIR); import seniority_rule as SR
     cov, sal = [], []
     for y in a.years:
-        e, m = f"{a.out}/{y}_emp.parquet", f"{a.out}/{y}_meta.parquet"
-        d = pd.read_parquet(f"{a.out}/draw_{y}.parquet")
+        e, m = f"{dst}/{y}_emp.parquet", f"{dst}/{y}_meta.parquet"
+        d = pd.read_parquet(f"{src}/draw_{sfx}{y}.parquet")
         if os.path.exists(e) and os.path.exists(m) and not a.force:
-            print(f"{y}: bodies exist"); B = pd.read_parquet(e).set_index("id").body; X = pd.read_parquet(f"{a.out}/{y}_x.parquet")
+            print(f"{y}: bodies exist"); B = pd.read_parquet(e).set_index("id").body; X = pd.read_parquet(f"{dst}/{y}_x.parquet")
         else:
             soc = str(d.onet_code.dropna().iloc[0]); ids = d.job_id.dropna().astype(str).tolist(); got = []
             for k in range(0, len(ids), BATCH):
@@ -91,10 +114,10 @@ def do_bodies(a):
             if ok.mean() < 0.99: sys.exit(f"STOP: {y}: only {ok.mean():.1%} of drawn texts came back with a matching sha1")
             X = X[ok]; B = X.set_index("id").body
             d[d.id.isin(B.index)][["id", "onet_code", "post_date"]].assign(body=lambda z: z.id.map(B)).to_parquet(e, index=False)
-            fr = pd.read_parquet(f"{a.out}/frame_{y}.parquet", columns=["employer"]); et = fr.employer.value_counts()
+            fr = pd.read_parquet(f"{src}/frame_{y}.parquet", columns=["employer"]); et = fr.employer.value_counts()
             d.assign(emp_texts=d.employer.map(et))[["id", "title_raw", "job_id", "state", "rcid", "company", "parent", "employer", "pool_rank",
                                                    "n_dupes", "emp_texts"]][d.id.isin(B.index)].to_parquet(m, index=False)
-            X.drop(columns="body").to_parquet(f"{a.out}/{y}_x.parquet", index=False)
+            X.drop(columns="body").to_parquet(f"{dst}/{y}_x.parquet", index=False)
             print(f"{y}: {len(B):,} of {len(d):,} drawn texts fetched and verified", flush=True)
         d = d[d.id.isin(B.index)].merge(X.drop(columns=["body"], errors="ignore").drop(columns="job_id"), on="id", how="left")
         L = [SR.level(t if isinstance(t, str) else "", B.get(i)) for i, t in zip(d.id, d.title_raw)]
@@ -102,18 +125,19 @@ def do_bodies(a):
         sal.append(d[["id", "job_id", "year", "salary", "salary_min", "salary_max", "salary_predicted"]])
         cov.append(d[["id", "title_raw", "job_id", "state", "rcid", "company", "parent", "employer", "pool_rank", "n_dupes", "year", "industry",
                       "metro", "remote", "staffing", "seniority", "mapped_role", "rule_level", "rule_years", "naics", "sector", "tier", "w", "pi"]])
-    if os.path.exists(f"{a.out}/covariates.parquet") and not a.force: print("covariates exist"); return
-    pd.concat(cov).to_parquet(f"{a.out}/covariates.parquet", index=False); pd.concat(sal).to_parquet(f"{a.out}/salaries.parquet", index=False)
+    if os.path.exists(f"{dst}/covariates.parquet") and not a.force: print("covariates exist"); return
+    pd.concat(cov).to_parquet(f"{dst}/covariates.parquet", index=False); pd.concat(sal).to_parquet(f"{dst}/salaries.parquet", index=False)
     print(f"covariates {sum(len(c) for c in cov):,} rows written")
 
 
 def main():
     ap = argparse.ArgumentParser(); sp = ap.add_subparsers(dest="cmd", required=True)
     f = sp.add_parser("frame"); f.add_argument("out"); f.add_argument("soc")
-    b = sp.add_parser("bodies"); b.add_argument("out")
-    for p in (f, b): p.add_argument("--years", default="2021,2026"); p.add_argument("--force", action="store_true")
+    h = sp.add_parser("headcount"); h.add_argument("out"); h.add_argument("soc")
+    b = sp.add_parser("bodies"); b.add_argument("out"); b.add_argument("--name", default="", help="draw name from calib_draw.py --name")
+    for p in (f, h, b): p.add_argument("--years", default="2021,2026"); p.add_argument("--force", action="store_true")
     a = ap.parse_args(); a.out = a.out.rstrip("/"); a.years = [int(v) for v in a.years.split(",")]; os.makedirs(a.out, exist_ok=True)
-    do_frame(a) if a.cmd == "frame" else do_bodies(a)
+    {"frame": do_frame, "headcount": do_headcount, "bodies": do_bodies}[a.cmd](a)
 
 
 if __name__ == "__main__":

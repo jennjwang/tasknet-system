@@ -27,6 +27,24 @@ The draw is **self-weighting**: downstream counts (posting floors, coverage) nee
 What is *not* calibrated: establishment size (OEWS does not publish occupation × size), seniority (no official benchmark), education and wages
 (checks only; posted wages are sparse and selected). These are reported, not targeted.
 
+## Headcount base (recommended): calibrate to who employs the workers, not who posts
+
+Raking to OEWS fixes the margins, but inside each cell an employer's share still follows its posting volume, which tracks turnover and
+recruiting style (job boards and staffing firms post far more than they employ). `calib_pull.py headcount` counts the occupation's US
+employment stock from Revelio profile positions (`individual_position`, active on Jan 1, Revelio sampling weight) per ultimate parent, and
+per state x seniority x NAICS-2. `calib_draw.py` options:
+
+| option | effect |
+|---|---|
+| `--base headcount` | each employer's total base weight = its profile headcount (floor `--hc-floor`, 1 worker), spread over its postings; then raking + caps |
+| `--size-target` | rake to the stock's employer-size bins (1-9, 10-99, 100-999, 1k-9.9k, 10k+ software developers): posting employers stand in for the ~27-29% of headcount at employers that did not post in the window (mostly small ones) |
+| `--sector-target profiles` | sector target = the stock's **firm**-NAICS mix, the same coding as the frame. OEWS codes **establishments** (HQ offices are 55, Amazon's tech offices are not retail), so firm-NAICS postings cannot match OEWS sector shares without distorting employers (Amazon squeezed into retail's 0.5%). The OEWS gap is still reported (`sector_oews`) |
+| `--seniority` | rake postings' seniority (Revelio 1-7, same scale as profiles) to the stock. Use when the claim is "tasks of the occupation's workers"; leave off for "what employers ask for" |
+| `--name` | separate outputs (`draw_<name>_<y>.parquet`, `BALANCE_<name>.md`; `bodies --name` writes into `<out>/<name>/`) |
+
+Recommended: `--base headcount --cap 0.02 --sector-target profiles --size-target` (+ `--seniority` for the worker-stock claim). The cap is 2%
+because the largest employers hold ~2-3% of the stock each (Amazon 3.3% in 2026).
+
 ## Run
 
 ```bash
@@ -34,8 +52,9 @@ cd work/embed-cluster/rebuild/calibrated_draw
 OUT=/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/sdev_15-1252
 UV="uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow --with openpyxl --with numpy"
 $UV python calib_pull.py frame $OUT 15-1252.00          # ~1 min per year on Redivis
-$UV python calib_draw.py $OUT --n 12000 --cap 0.01      # seconds; writes BALANCE.md
-$UV python calib_pull.py bodies $OUT                    # ~12 Redivis queries per year
+$UV python calib_pull.py headcount $OUT 15-1252.00      # ~20 s per year on Redivis
+$UV python calib_draw.py $OUT --base headcount --cap 0.02 --sector-target profiles --size-target --name hc_full   # seconds; BALANCE_hc_full.md
+$UV python calib_pull.py bodies $OUT --name hc_full     # ~6 Redivis queries per year; occ_pull files in $OUT/hc_full/
 uv run --no-project --with pandas --with numpy --with pytest --with openpyxl --with pyarrow python -m pytest -q test_calib.py
 ```
 
@@ -71,3 +90,26 @@ What the frame looks like against OEWS:
   their main business, so only 135–239 postings say 55. It is freed (kept at frame share) and the other sectors are renormalised.
 - **Job boards and aggregators appear as employers** (DHI Group, "Jobs via Dice", Lensa; staffing firms Net2Source, Synergistic IT): ~10% of the
   2026 frame; each hits the 1% cap in the draw. Open decision: keep (capped) or drop from the frame.
+
+## Second run: headcount base (15-1252, 2026-12-15)
+
+Profile stock: 1.85M (2021) / 2.37M (2026) weighted US positions at 173k / 222k parent employers; ~10% have no employer match. Employers that
+posted in the window hold 74% (2021) / 71% (2026) of the employer-matched headcount. Gaps of the calibrated draw (2021 / 2026; targeted
+margins in bold):
+
+| draw | sector | sector vs OEWS | state | employer size | seniority | employers | Kish deff |
+|---|---|---|---|---|---|---|---|
+| postings base (`BALANCE.md`) | **0.01** (OEWS) | — | **0.19 / 0.55** | 9.8 / 10.3 | 2.5 / 24.0 | 6,044 / 6,091 | 1.6 / 1.7 |
+| headcount, OEWS sector (`hc`) | **0.01** (OEWS) | — | **0.30 / 0.31** | 16.5 / 16.6 | 4.5 / 27.6 | 4,025 / 4,196 | 4.7 / 7.0 |
+| headcount + profile sector + size (`hc_full`) | **0.01** (profiles) | 23.5 / 24.5 | **0.26 / 0.33** | **0.13 / 0.32** | 2.8 / 25.9 | 6,140 / 6,274 | 3.6 / 5.2 |
+| `hc_full` + seniority (`hc_full_sen`) | **0.01** (profiles) | 23.5 / 24.5 | **0.25 / 0.23** | **0.24 / 0.20** | **0.9 / 0.3** | 6,127 / 6,122 | 3.6 / 6.9 |
+
+- The postings base under-represents big employers (10k+ developers: 3-4% of the draw vs 14-15% of the stock) and gives 15-19% of the draw to
+  employers with no profiles at all (job boards, staffing). Headcount base: ~1%. Top employers of `hc_full`: Microsoft/Alphabet, Amazon, Meta,
+  IBM, Oracle, Apple, JPMorgan, US government, Capital One.
+- Headcount base without the size target over-samples 1k-9.9k employers (35% vs 24%) and under-samples 1-9 (5% vs 21%): small employers
+  rarely post in a 4-month window. The size target fixes it.
+- Firm vs establishment NAICS: the stock is 35% sector 51 and 17-18% sector 54 by firm NAICS; OEWS (establishments) says 21% and 41%. No draw
+  can match both; `hc_full` matches the firm coding and reports the OEWS gap.
+- 2026 posting seniority is much more senior than the stock (level 3: 48% of postings vs 27% of workers; level 2: 26% vs 48%); in 2021 the two
+  agree within 3pp. Either junior hiring fell or the posting classifier shifted; `--seniority` closes it at a deff cost (6.9 in 2026).

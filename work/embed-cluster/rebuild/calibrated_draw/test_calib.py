@@ -55,3 +55,18 @@ def test_sector_and_near_dedupe():
                       "state": ["Ohio"] * 4, "metro": ["x"] * 4, "post_date": ["2026-01-01", "2026-01-20", "2026-04-30", "2026-01-01"]})
     d = C.near_dedupe(f)
     assert sorted(d.id) == ["b", "c", "d"]   # a,b same title within 60 days -> keep smaller hash b; c is 100 days later; d other title
+
+
+def test_rake_with_base_weights_keeps_within_cell_ratios():
+    f = synth(); r = np.random.default_rng(3); w0 = r.lognormal(0, 1, len(f)); n = 20   # small n, cap 1: no row or employer cap binds
+    w, diag = C.rake(f, MARG, f.employer, n, 1.0, w0=w0)
+    assert diag["converged"]
+    for col, tgt in MARG.items():
+        s = pd.Series(w).groupby(f[col].values).sum(); s = s[list(tgt)] / s[list(tgt)].sum()
+        assert np.allclose(s.values, list(tgt.values()), atol=1e-3)
+    cell = (f.sector + "|" + f.state_c).values; ratio = w / w0   # raking multiplies every row of a cell by the same factor
+    assert all(np.ptp(ratio[cell == c]) < 1e-6 * ratio[cell == c].mean() for c in np.unique(cell))
+
+
+def test_size_bins():
+    assert [C.size_bin(h) for h in (0, 0.5, 1, 9.9, 10, 999, 1000, 10000, 5e4)] == ["0 no profiles", "0 no profiles", "1-9", "1-9", "10-99", "100-999", "1k-9.9k", "10k+", "10k+"]
