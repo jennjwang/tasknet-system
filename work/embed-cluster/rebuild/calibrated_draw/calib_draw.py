@@ -16,8 +16,9 @@ Steps, per year:
   3 capped raking: weights start at 1 per posting and are raked (iterative proportional fitting) to the OEWS shares of every margin; after
     each sweep, employers whose expected draw n*w/sum(w) exceeds CAP*n are scaled down to the cap and rows are capped at inclusion
     probability 1; repeat until margins are within TOL and the caps hold (or MAX_ITER; the residuals are reported either way).
-  4 systematic PPS draw of exactly n rows with inclusion probability pi = n*w/sum(w), rows ordered by sector, state, tier, employer, hash
-    (implicit stratification: every sector x state cell gets its expected count +-1). pool_rank is a fresh random order of the drawn rows,
+  4 systematic PPS draw of exactly n rows with inclusion probability pi = n*w/sum(w), rows ordered by sector, employer, state, tier, hash
+    (implicit stratification: every sector, and every employer within a sector, gets its expected count +-1, so the employer cap also
+    holds in the realised draw; states are calibrated in expectation by the raking). pool_rank is a fresh random order of the drawn rows,
     so any prefix (e.g. the first 1000) is a random subsample of a calibrated sample.
   5 report: OEWS target vs frame vs calibrated draw vs occ_pull's one-per-employer rule replayed on the same frame, per margin (share
     differences in pp and standardised differences); plus seniority, remote, staffing, employer concentration and the Kish design effect.
@@ -52,6 +53,7 @@ STATE_ABBR = {
     "North Dakota": "ND", "Ohio": "OH", "Oklahoma": "OK", "Oregon": "OR", "Pennsylvania": "PA", "Rhode Island": "RI",
     "South Carolina": "SC", "South Dakota": "SD", "Tennessee": "TN", "Texas": "TX", "Utah": "UT", "Vermont": "VT", "Virginia": "VA",
     "Washington": "WA", "West Virginia": "WV", "Wisconsin": "WI", "Wyoming": "WY"}
+STATE_ALIAS = {"Washington, D.C.": "District of Columbia"}   # Revelio spelling -> OEWS AREA_TITLE
 SECTOR_OF_2D = {"31": "31-33", "32": "31-33", "33": "31-33", "44": "44-45", "45": "44-45", "48": "48-49", "49": "48-49",
                 "92": "99"}   # OEWS puts public administration (NAICS 92) in its government sector 99
 
@@ -118,6 +120,18 @@ def oews_targets(soc: str, year: int, root: str, large_metro: int) -> dict:
 
 
 # ---------------------------------------------------------------- frame cells
+def plain(df: pd.DataFrame) -> pd.DataFrame:
+    """Redivis frames carry pyarrow-backed dtypes (no cumsum on bool, odd NA handling): numbers -> float, everything else -> object."""
+    out = df.copy()
+    for c in out.columns:
+        if "pyarrow" in str(out[c].dtype) or str(out[c].dtype) in ("string", "boolean", "Int64"):
+            num = pd.api.types.is_numeric_dtype(out[c].dtype) and not pd.api.types.is_bool_dtype(out[c].dtype)
+            out[c] = out[c].astype(float) if num else out[c].astype(object).where(out[c].notna(), None)
+    if "state" in out: out["state"] = out.state.replace(STATE_ALIAS)
+    if "staffing" in out: out["staffing"] = out.staffing.map(lambda v: None if v is None else str(v).lower() == "true")
+    return out
+
+
 def sector_of(naics) -> str | None:
     if naics is None or (isinstance(naics, float) and np.isnan(naics)): return None
     d = re.sub(r"\D", "", str(naics).split(".")[0])[:2]
@@ -168,6 +182,7 @@ def rake(cells: pd.DataFrame, margins: dict[str, dict[str, float]], employer: pd
     """Capped raking. margins: column -> {category: target share}; categories not in a margin's dict are free (kept at their current mass).
     Returns weights w (sum = number of rows) and diagnostics. Inclusion probability is n*w/sum(w)."""
     N = len(cells); w = np.ones(N); cap_n = max(cap * n, 1.0)
+    margins, freed = feasible(cells, margins, employer, n, cap_n)
     fac = {}
     for col, tgt in margins.items():
         codes, cats = pd.factorize(cells[col], sort=True)
@@ -192,8 +207,28 @@ def rake(cells: pd.DataFrame, margins: dict[str, dict[str, float]], employer: pd
     diag = {"iterations": it, "converged": bool(dev < tol and emax <= cap_n * (1 + 1e-3)), "max_margin_dev": float(dev),
             "max_employer_expected": float(np.bincount(emp, pi).max()), "employer_cap": cap_n, "max_pi": float(pi.max()),
             "kish_deff": float(N * (w ** 2).sum() / w.sum() ** 2),
-            "target_mass_without_frame_rows": {c: round(v[4], 6) for c, v in fac.items() if v[4] > 0}}
+            "target_mass_without_frame_rows": {c: round(v[4], 6) for c, v in fac.items() if v[4] > 0}, "freed_for_capacity": freed, "effective_targets": margins}
+    if not np.isfinite(w).all(): sys.exit(f"STOP: raking produced non-finite weights: {diag}")
     return w, diag
+
+
+def feasible(cells, margins, employer, n, cap_n, safety=0.9):
+    """A category whose OEWS target asks for more draws than the frame can give (sum over employers of min(rows, cap)) cannot be met; raking
+    toward it blows the weights up. Such categories are made free (kept at frame share) and the rest renormalised; repeat until all fit.
+    Typical case: OEWS sector 55 (corporate HQ establishments) vs Revelio's firm-level NAICS, which almost never says 55."""
+    margins = {k: dict(v) for k, v in margins.items()}; freed = {}
+    for col, tgt in margins.items():
+        g = pd.DataFrame({"c": cells[col].values, "e": employer.values}).groupby(["c", "e"]).size().clip(upper=cap_n).groupby(level=0).sum()
+        while True:
+            free_frac = cells[col].map(lambda c: c not in tgt).mean(); tot = sum(tgt.values())
+            bad = {c: v for c, v in tgt.items() if v / tot * n * (1 - free_frac) > safety * g.get(c, 0)}
+            if not bad: break
+            for c, v in bad.items():
+                freed.setdefault(col, []).append({"cat": c, "oews_share": round(v / tot, 5), "frame_capacity": int(g.get(c, 0)),
+                                                  "draws_asked": round(v / tot * n * (1 - free_frac), 1)})
+                del tgt[c]
+        margins[col] = {c: v / sum(tgt.values()) for c, v in tgt.items()}
+    return margins, freed
 
 
 def margin_dev(fac, w) -> float:
@@ -231,16 +266,18 @@ def shares(s: pd.Series, w=None) -> pd.Series:
     return pd.Series(w, index=s.index).groupby(s.values).sum() / w.sum()
 
 
-def balance(margins, frame, draw, old, w) -> dict:
+def balance(margins, effective, frame, draw, old, w) -> dict:
+    """margins: raw OEWS shares; effective: the targets actually raked to (capacity-freed categories removed, rest renormalised)."""
     out = {}
-    for col, tgt in margins.items():
-        cats = sorted(set(tgt) | set(frame[col]))
+    for col, raw in margins.items():
+        tgt = effective.get(col, {})
+        cats = sorted(set(raw) | set(frame[col]))
         fr, fw, dr, ol = (shares(frame[col]), shares(frame[col], w), shares(draw[col]), shares(old[col]))
         rows = []
         for c in cats:
             t = tgt.get(c)
             def sd(p): return None if t is None or t <= 0 or t >= 1 else round((p - t) / np.sqrt(t * (1 - t)), 3)
-            rows.append({"cat": c, "oews": t, "frame": round(fr.get(c, 0.0), 5), "frame_weighted": round(fw.get(c, 0.0), 5),
+            rows.append({"cat": c, "oews_raw": raw.get(c), "freed": c in raw and c not in tgt, "oews": t, "frame": round(fr.get(c, 0.0), 5), "frame_weighted": round(fw.get(c, 0.0), 5),
                          "draw": round(dr.get(c, 0.0), 5), "one_per_employer": round(ol.get(c, 0.0), 5),
                          "sd_draw": sd(dr.get(c, 0.0)), "sd_one_per_employer": sd(ol.get(c, 0.0))})
         def worst(k):
@@ -256,21 +293,25 @@ def described(df: pd.DataFrame) -> dict:
     e = df.employer.value_counts(normalize=True)
     sen = pd.to_numeric(df.seniority, errors="coerce")
     return {"n": int(len(df)), "employers": int(df.employer.nunique()), "top_employer_share": round(float(e.iloc[0]), 4),
-            "top_employer": str(e.index[0]), "hhi": round(float((e ** 2).sum()), 5),
+            "top_employer": str(e.index[0]), "top10": {str(k): round(float(v), 4) for k, v in e.head(10).items()}, "hhi": round(float((e ** 2).sum()), 5),
             "seniority": {str(int(k)): round(v, 4) for k, v in sen.value_counts(normalize=True).sort_index().items()},
             "remote": {str(k): round(v, 4) for k, v in df.remote.fillna("missing").value_counts(normalize=True).items()},
-            "staffing_share": round(float(df.staffing.fillna(False).astype(bool).mean()), 4),
+            "staffing_share": round(float(df.staffing.map(lambda v: v is True).mean()), 4),
             "naics_missing": round(float(df.naics.isna().mean()), 4), "state_missing": round(float((~df.state.isin(STATE_ABBR)).mean()), 4)}
 
 
 def md_table(col, b, titles=None, top=25) -> str:
-    rows = sorted(b["rows"], key=lambda r: -(r["oews"] or 0))[:top]
-    h = f"\n#### {col}: max |share − OEWS| frame {b['max_pp_frame']}pp → calibrated draw {b['max_pp_draw']}pp (one-per-employer rule {b['max_pp_one_per_employer']}pp); free share {b['free_share_frame']}\n\n"
-    h += "| category | OEWS | frame | calibrated draw | one per employer | sd draw | sd one-per-employer |\n|---|---|---|---|---|---|---|\n"
+    rows = sorted(b["rows"], key=lambda r: -(r.get("oews_raw") or 0))[:top]
+    h = (f"\n#### {col}: max |share − target| frame {b['max_pp_frame']}pp → calibrated draw {b['max_pp_draw']}pp (one-per-employer rule "
+         f"{b['max_pp_one_per_employer']}pp); uncalibrated (free) share of frame {b['free_share_frame']}\n\n"
+         "target = OEWS share renormalised over the categories the frame can supply; *freed* = OEWS asks for more postings than the frame has "
+         "(kept at frame share)\n\n")
+    h += "| category | OEWS | target | frame | calibrated draw | one per employer | sd draw | sd one-per-employer |\n|---|---|---|---|---|---|---|---|\n"
     for r in rows:
-        name = r["cat"] + (f" {titles[r['cat']][:40]}" if titles and r["cat"] in titles else "")
+        name = r["cat"] + (f" {titles[r['cat']][:40]}" if titles and r["cat"] in titles else "") + (" *freed*" if r.get("freed") else "")
         f = lambda v: "—" if v is None else f"{100 * v:.1f}%"
-        h += f"| {name} | {f(r['oews'])} | {f(r['frame'])} | {f(r['draw'])} | {f(r['one_per_employer'])} | {r['sd_draw']} | {r['sd_one_per_employer']} |\n"
+        h += (f"| {name} | {f(r.get('oews_raw'))} | {f(r['oews'])} | {f(r['frame'])} | {f(r['draw'])} | {f(r['one_per_employer'])} | "
+              f"{r['sd_draw']} | {r['sd_one_per_employer']} |\n")
     return h
 
 
@@ -284,7 +325,7 @@ def main():
     a = ap.parse_args(); out = a.out.rstrip("/"); md = [f"# Calibrated draw — balance report\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, seed {a.seed}\n"]
     for y in [int(v) for v in a.years.split(",")]:
         if os.path.exists(f"{out}/draw_{y}.parquet") and not a.force: print(f"{y}: draw exists (use --force)"); continue
-        frame = pd.read_parquet(f"{out}/frame_{y}.parquet")
+        frame = plain(pd.read_parquet(f"{out}/frame_{y}.parquet"))
         soc = str(frame.onet_code.dropna().iloc[0])[:7]
         T = oews_targets(soc, y, a.oews, a.large_metro); n0 = len(frame)
         f = frame if a.no_near_dedupe else near_dedupe(frame)
@@ -296,7 +337,7 @@ def main():
         if "tier" in T: margins["tier"] = T["tier"]
         w, diag = rake(f, margins, f.employer, a.n, a.cap)
         f["w"] = w; f["pi"] = a.n * w / w.sum()
-        order = np.lexsort((f.h.values, f.employer.astype(str).values, f.tier.values, f.state_c.values, f.sector.values))
+        order = np.lexsort((f.h.values, f.tier.values, f.state_c.values, f.employer.astype(str).values, f.sector.values))
         sel = systematic_pps(f.pi.values, order, f"calib:{a.seed}:{y}")
         d = f.iloc[sel].copy()
         d["pool_rank"] = d.id.map(lambda i: hashlib.sha1(f"calibrank:{a.seed}:{y}:{i}".encode()).hexdigest()).rank(method="first").astype(int) - 1
@@ -307,7 +348,7 @@ def main():
                          state_c=old.state.where(old.state.isin(T["state"]), "other" + FREE))
         old["tier"] = metro_tier(old, T.get("msa_index"))
         report = {"year": y, "soc": soc, "oews": {k: v for k, v in T.items() if k != "msa_index"}, "frame_texts": n0, "after_near_dedupe": len(f),
-                  "rake": diag, "balance": balance(margins | ({} if "tier" in T else {"tier": {}}), f, d, old, w),
+                  "rake": diag, "balance": balance(margins | ({} if "tier" in T else {"tier": {}}), diag["effective_targets"], f, d, old, w),
                   "described": {"frame": described(f), "draw": described(d), "one_per_employer": described(old)}}
         json.dump({k: v for k, v in T.items()}, open(f"{out}/targets_{y}.json", "w"), indent=1)
         json.dump(report, open(f"{out}/balance_{y}.json", "w"), indent=1, default=str)
@@ -320,10 +361,12 @@ def main():
                   f"max margin deviation {diag['max_margin_dev']:.1e}, Kish deff {diag['kish_deff']:.2f}, largest employer expected "
                   f"{diag['max_employer_expected']:.0f} (cap {diag['employer_cap']:.0f})\n\n")
         for nt in T["notes"]: md.append(f"- {nt}\n")
+        for col, fr in diag.get("freed_for_capacity", {}).items():
+            for x in fr: md.append(f"- freed for capacity: {col} {x['cat']} (OEWS {100 * x['oews_share']:.1f}%, needs {x['draws_asked']:.0f} draws, frame can give {x['frame_capacity']})\n")
         for col, b in R["balance"].items():
             md.append(md_table(col, b, T["sector_titles"] if col == "sector" else None))
         md.append("\n#### described (no official benchmark)\n\n| | frame | calibrated draw | one per employer |\n|---|---|---|---|\n")
-        for k in ("n", "employers", "top_employer", "top_employer_share", "hhi", "staffing_share", "naics_missing", "state_missing", "seniority", "remote"):
+        for k in ("n", "employers", "top_employer", "top_employer_share", "hhi", "staffing_share", "naics_missing", "state_missing", "seniority", "remote", "top10"):
             md.append(f"| {k} | {D['frame'][k]} | {D['draw'][k]} | {D['one_per_employer'][k]} |\n")
     if len(md) > 1: open(f"{out}/BALANCE.md", "w").write("".join(md))
 
