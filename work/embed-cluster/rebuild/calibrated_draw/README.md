@@ -113,3 +113,43 @@ margins in bold):
   can match both; `hc_full` matches the firm coding and reports the OEWS gap.
 - 2026 posting seniority is much more senior than the stock (level 3: 48% of postings vs 27% of workers; level 2: 26% vs 48%); in 2021 the two
   agree within 3pp. Either junior hiring fell or the posting classifier shifted; `--seniority` closes it at a deff cost (6.9 in 2026).
+
+## Any occupation: `calib_occ.py` and the fallback rules
+
+```bash
+uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow --with openpyxl --with numpy \
+  python calib_occ.py /Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/<name> <O*NET code> [--years 2021,2026] [--no-bodies] [--pull-dir DIR]
+# or: python calib_occ.py --tag <occ_runs tag>     (soc + years from eval/occ_runs/<tag>/config.json)
+```
+
+frame → headcount → `calib_draw.py --preset hc_full` → bodies, each step skipped when its output exists. `--pull-dir` copies the four
+`occ_pull` files into an `occ_runs/<tag>/pull/` folder and refuses to overwrite. Rules applied per year (declared 2026-12-15 before the
+cross-occupation tests) and written into `BALANCE_hc_full.md`:
+
+| situation | rule |
+|---|---|
+| O*NET code OEWS does not publish | targets from the detailed SOC, else its broad group (XX-XXX0), else its minor group (XX-XX00) |
+| no postings under the code | STOP with a message (e.g. 43-5052.00 Postal Service Mail Carriers has none in Revelio) |
+| > 400k raw postings in a window | frame = uniform hash subsample of distinct texts to ~400k (`frame_keep` column) |
+| profile coverage < 0.25 raw profile positions per OEWS job | profiles too thin: postings base + OEWS sector, no size/seniority target |
+| frame smaller than 2n | n = half the (near-deduped) frame |
+| too few employers for the cap | cap raised ×1.25 until employer capacity ≥ n/0.9 |
+| raking does not converge (margins + caps jointly infeasible) | cap raised ×1.5 and re-raked, up to no cap; margins are never relaxed |
+| a margin category the frame cannot supply | freed (kept at frame share), others renormalised |
+| any row with π > 1 | standard certainty-unit capping (iterated) |
+
+Cross-occupation tests (`calibrated_draw_runs/gen_test/`, no bodies):
+
+| occupation | frame 2021 / 2026 | path taken | max gap after draw (sector / state) |
+|---|---|---|---|
+| 35-9021.00 Dishwashers | 26k / 25k | profile coverage 0.03 → postings base + OEWS sector | 0.01 / 0.2 pp |
+| 15-2021.00 Mathematicians | 160 / 407 | n = 80 / 203 (half the frame); many thin sectors and states freed | 0.5–1.3 / 2.5–3.1 pp |
+| 15-1243.01 Data Warehousing Specialists | 31k / 74k | O*NET-only code → SOC 15-1243 targets; headcount base | 0.01 / 0.1–0.2 pp |
+| 33-9093.00 Transportation Security Screeners | 205 / 574 | coverage 0.02 → postings base; cap raised to 5.9% / 9.2% (few employers) | 0.0 / 0.9–2.8 pp |
+| 43-5052.00 Postal Service Mail Carriers | 0 | STOP: no postings under the code | — |
+| 13-1071.00 HR Specialists (full run, bodies) | 90k / 100k | headcount base (coverage ~1.0) | 0.01 / 0.3 pp (one-per-employer: 9.5–9.8 / 3.1–10.4) |
+
+Notes: for small occupations the draw is half the frame, so calibration is nominal (sampling noise dominates). Revelio's code can be noisy
+for some occupations (33-9093 postings are mostly private security firms, not TSA): that is a coding problem, not a sampling one; see
+`eval/SOC_CODING_REVIEW.md` (task check only as a light filter). Systematic PPS is sensitive to tiny weight changes, so any code change to the
+raking changes which postings are drawn (not their distribution); redraws reuse already-fetched texts (`bodies --force`).

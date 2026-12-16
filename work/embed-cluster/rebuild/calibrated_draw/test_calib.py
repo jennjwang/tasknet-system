@@ -70,3 +70,9 @@ def test_rake_with_base_weights_keeps_within_cell_ratios():
 
 def test_size_bins():
     assert [C.size_bin(h) for h in (0, 0.5, 1, 9.9, 10, 999, 1000, 10000, 5e4)] == ["0 no profiles", "0 no profiles", "1-9", "1-9", "10-99", "100-999", "1k-9.9k", "10k+", "10k+"]
+
+
+def test_cap_rows_iterates_to_pi_le_1():
+    w = np.array([100.0, 50, 1, 1, 1, 1, 1, 1]); n = 4
+    pi = 4 * C.cap_rows(w, n) / C.cap_rows(w, n).sum()
+    assert np.isclose(pi.sum(), 4) and pi.max() <= 1 + 1e-12 and np.allclose(pi[:2], 1) and np.allclose(pi[2:], 2 / 6)

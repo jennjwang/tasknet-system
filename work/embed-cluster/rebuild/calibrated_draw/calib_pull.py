@@ -36,6 +36,7 @@ CREF = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.individual_comp
 ENV = "/Users/jenniferwang/PhD/tasknet/onet/.env"
 SR_DIR = "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/recover"   # seniority_rule.py, as occ_pull.py
 BATCH = 2000
+FRAME_MAX = 400_000   # raw postings in a window above which the frame is a uniform random subsample of distinct texts (memory on the Mac)
 
 
 def redivis_client():
@@ -51,7 +52,7 @@ def window(soc: str, y: int, alias: str = "") -> str:
             f"AND {a}description IS NOT NULL AND LENGTH({a}description) > 200")
 
 
-def sql_frame(soc: str, y: int) -> str:
+def sql_frame(soc: str, y: int, keep: float = 1.0) -> str:
     return f"""WITH g AS (
   SELECT TO_HEX(SHA1(description)) id, ANY_VALUE(onet_code) onet_code, MIN(post_date) post_date, MIN(job_id) job_id, ANY_VALUE(title_raw) title_raw,
     ANY_VALUE(state) state, ANY_VALUE(metro_area) metro, MIN(rcid) rcid, ANY_VALUE(company) company, ANY_VALUE(ultimate_parent_company_name) parent,
@@ -61,7 +62,8 @@ def sql_frame(soc: str, y: int) -> str:
 c AS (SELECT rcid, ANY_VALUE(naics_code) naics FROM `{CREF}` WHERE naics_code IS NOT NULL AND naics_code != '' GROUP BY rcid)
 SELECT g.*, COALESCE(g.parent, g.company, CAST(g.rcid AS STRING)) employer, TO_HEX(SHA1(CONCAT('us{y}cal', g.id))) h,
   COALESCE(c1.naics, c2.naics) naics, IF(c1.naics IS NOT NULL, 'company', IF(c2.naics IS NOT NULL, 'parent', NULL)) naics_from
-FROM g LEFT JOIN c c1 ON c1.rcid = g.rcid LEFT JOIN c c2 ON c2.rcid = g.parent_rcid"""
+FROM g LEFT JOIN c c1 ON c1.rcid = g.rcid LEFT JOIN c c2 ON c2.rcid = g.parent_rcid""" + (
+        f"\nWHERE MOD(ABS(FARM_FINGERPRINT(g.id)), 1000000) < {int(keep * 1_000_000)}" if keep < 1 else "")
 
 
 def do_frame(a):
@@ -69,11 +71,15 @@ def do_frame(a):
     for y in a.years:
         o = f"{a.out}/frame_{y}.parquet"
         if os.path.exists(o) and not a.force: print(f"{y}: frame exists"); continue
-        t0 = time.time(); f = R.query(sql_frame(a.soc, y)).to_pandas_dataframe(progress=False)
+        t0 = time.time()
+        raw = int(R.query(f"SELECT COUNT(*) n FROM `{FULL}` WHERE {window(a.soc, y)}").to_pandas_dataframe(progress=False).n.iloc[0])
+        if raw == 0: sys.exit(f"STOP: no {a.soc} postings in {y}'s window (check the O*NET code: Revelio uses the 8-character code, e.g. 15-1252.00)")
+        keep = min(1.0, FRAME_MAX / raw)
+        f = R.query(sql_frame(a.soc, y, keep)).to_pandas_dataframe(progress=False); f["frame_keep"] = keep
         for c in ("job_id", "rcid", "parent_rcid", "naics"):
             f[c] = f[c].map(lambda v: None if pd.isna(v) else str(int(v)) if isinstance(v, float) else str(v))
         f.to_parquet(o, index=False)
-        print(f"{a.soc} {y}: {len(f):,} texts, {f.employer.nunique():,} employers, naics missing {f.naics.isna().mean():.2%} "
+        print(f"{a.soc} {y}: {raw:,} raw postings, kept {keep:.0%} of distinct texts: {len(f):,} texts, {f.employer.nunique():,} employers, naics missing {f.naics.isna().mean():.2%} "
               f"(from parent {(f.naics_from == 'parent').mean():.2%}) in {time.time() - t0:.0f}s", flush=True)
 
 
@@ -103,13 +109,21 @@ def do_bodies(a):
         if os.path.exists(e) and os.path.exists(m) and not a.force:
             print(f"{y}: bodies exist"); B = pd.read_parquet(e).set_index("id").body; X = pd.read_parquet(f"{dst}/{y}_x.parquet")
         else:
-            soc = str(d.onet_code.dropna().iloc[0]); ids = d.job_id.dropna().astype(str).tolist(); got = []
+            soc = str(d.onet_code.dropna().iloc[0]); got = []
+            reuse = pd.DataFrame(columns=["id", "job_id", "body"])
+            if os.path.exists(e) and os.path.exists(f"{dst}/{y}_x.parquet"):   # a redraw: keep texts already fetched (and verified) for postings still drawn
+                reuse = pd.read_parquet(f"{dst}/{y}_x.parquet").merge(pd.read_parquet(e, columns=["id", "body"]), on="id")
+                reuse = reuse[reuse.id.isin(d.id)].astype({"job_id": str})
+            todo = d[~d.id.isin(reuse.id)]; ids = todo.job_id.dropna().astype(str).tolist()
+            if len(reuse): print(f"  {y}: reusing {len(reuse):,} fetched texts, fetching {len(ids):,}", flush=True)
             for k in range(0, len(ids), BATCH):
                 q = f"""SELECT CAST(job_id AS STRING) job_id, ANY_VALUE(description) body, ANY_VALUE(mapped_role) mapped_role, ANY_VALUE(salary) salary,
                   ANY_VALUE(salary_min) salary_min, ANY_VALUE(salary_max) salary_max, ANY_VALUE(salary_predicted) salary_predicted
                   FROM `{FULL}` WHERE {window(soc, y)} AND CAST(job_id AS STRING) IN ({",".join(f"'{i}'" for i in ids[k:k + BATCH])}) GROUP BY job_id"""
                 got.append(R.query(q).to_pandas_dataframe(progress=False)); print(f"  {y}: {min(k + BATCH, len(ids))}/{len(ids)}", flush=True)
-            X = pd.concat(got).merge(d[["id", "job_id"]].astype({"job_id": str}), on="job_id", how="right")
+            new = (pd.concat(got).merge(todo[["id", "job_id"]].astype({"job_id": str}), on="job_id", how="right") if got
+                   else pd.DataFrame(columns=list(reuse.columns)))
+            X = pd.concat([reuse, new], ignore_index=True)
             ok = X.body.map(lambda b: isinstance(b, str)) & (X.body.map(lambda b: hashlib.sha1(b.encode()).hexdigest() if isinstance(b, str) else "") == X.id)
             if ok.mean() < 0.99: sys.exit(f"STOP: {y}: only {ok.mean():.1%} of drawn texts came back with a matching sha1")
             X = X[ok]; B = X.set_index("id").body
@@ -118,7 +132,7 @@ def do_bodies(a):
             d.assign(emp_texts=d.employer.map(et))[["id", "title_raw", "job_id", "state", "rcid", "company", "parent", "employer", "pool_rank",
                                                    "n_dupes", "emp_texts"]][d.id.isin(B.index)].to_parquet(m, index=False)
             X.drop(columns="body").to_parquet(f"{dst}/{y}_x.parquet", index=False)
-            print(f"{y}: {len(B):,} of {len(d):,} drawn texts fetched and verified", flush=True)
+            print(f"{y}: {len(B):,} of {len(d):,} drawn texts in hand and verified", flush=True)
         d = d[d.id.isin(B.index)].merge(X.drop(columns=["body"], errors="ignore").drop(columns="job_id"), on="id", how="left")
         L = [SR.level(t if isinstance(t, str) else "", B.get(i)) for i, t in zip(d.id, d.title_raw)]
         d["rule_level"] = [l[0] for l in L]; d["rule_years"] = [l[1] for l in L]
