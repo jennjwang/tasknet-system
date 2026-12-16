@@ -1,16 +1,12 @@
-"""One occupation, end to end (2026-12-15). MAC STEP (Redivis queries run on Redivis; the draw is pandas on metadata).
+"""One occupation, end to end. MAC STEP (Redivis queries run on Redivis; the draw is pandas on metadata).
 
-  python calib_occ.py <out dir> <O*NET code> [--years 2021,2026] [--n 12000] [--salaried] [--no-bodies] [--pull-dir DIR] [--force-draw]
-  python calib_occ.py --tag <occ_runs tag> [--root DIR]      # soc + years from eval/occ_runs/<tag>/config.json, out = <root>/<tag>
+  ./calib.sh occ <out dir> <O*NET code> [--salaried] [--years 2021,2026] [--n 12000] [--no-bodies] [--pull-dir DIR] [--force-draw]
+  ./calib.sh occ --tag <occ_runs tag> [--root DIR]     # soc + years from <CALIB_OCC_RUNS>/<tag>/config.json, out = <root>/<tag>
 
-Steps (each skipped when its output exists): calib_pull.py frame -> calib_pull.py headcount -> calib_draw.py --preset hc_full (the owner's
-choice: headcount base, profile-stock sector + employer-size targets, state to OEWS, 2% cap; per-year fallbacks for thin profiles, small
-frames and dominant employers are applied and written to BALANCE_hc_full.md) -> calib_pull.py bodies --name hc_full.
---pull-dir copies <out>/hc_full/{<y>_emp,<y>_meta}.parquet, covariates.parquet, salaries.parquet there (occ_launch's pull/ layout); it
-refuses to overwrite existing files.
-
-Run with the same uv environment as the steps:
-uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow --with openpyxl --with numpy python calib_occ.py ...
+Steps, each skipped when its output exists: calib_pull.py frame -> calib_pull.py headcount -> calib_draw.py (hc_full; --salaried: only
+postings with an employer-posted salary, draw name hc_full_sal) -> calib_pull.py bodies. Prints the head of BALANCE_<name>.md.
+--pull-dir copies <out>/<name>/{<y>_emp,<y>_meta}.parquet, covariates.parquet, salaries.parquet there (occ_launch's pull/ layout) and
+refuses to overwrite existing files. --force-draw redraws (texts already fetched are reused by bodies).
 """
 from __future__ import annotations
 
@@ -22,8 +18,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OCC_RUNS = "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/rebuild/eval/occ_runs"
-ROOT = "/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs"
+OCC_RUNS = os.environ.get("CALIB_OCC_RUNS", "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/rebuild/eval/occ_runs")
+ROOT = os.environ.get("CALIB_ROOT", "/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs")
 
 
 def step(args: list[str]):
@@ -60,8 +56,8 @@ def main():
              + (["--force"] if a.force_draw else []))
     print(open(f"{out}/BALANCE_{name}.md").read().split("\n## ")[0])
     if a.no_bodies: return
-    if not os.path.exists(f"{out}/{name}/covariates.parquet"):
-        step(["calib_pull.py", "bodies", out, "--name", name, "--years", years])
+    if a.force_draw or not os.path.exists(f"{out}/{name}/covariates.parquet"):   # a redraw must refetch (bodies reuses texts still drawn)
+        step(["calib_pull.py", "bodies", out, "--name", name, "--years", years] + (["--force"] if a.force_draw else []))
     if a.pull_dir:
         files = [f"{y}_{k}.parquet" for y in ys for k in ("emp", "meta")] + ["covariates.parquet", "salaries.parquet"]
         clash = [f for f in files if os.path.exists(f"{a.pull_dir}/{f}")]

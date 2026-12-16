@@ -2,8 +2,10 @@
 and, optionally, the employer check. Free and light (pandas). Drop-in replacement for postings/steps/prepare/draw.py and
 occ_runner/gen/draw_occ.py: same environment, same outputs.
 
-    python calib_refine.py <out dir> [N=4000] --pull <pull dir> [--employer-check <employer_check.parquet>] [--seed 0]
-    env OCC_PHASEA (prefix; + year = phase A folder), OCC_TAG, OCC_YEARS        (as draw.py)
+    python calib_refine.py <out dir> [N=4000] --pull <pull dir> --phasea <prefix> [--tag T] [--years 2021,2026]
+                           [--employer-check <employer_check.parquet>] [--seed 0]
+    --phasea/--tag/--years default to env OCC_PHASEA (prefix; + year = phase A folder), OCC_TAG, OCC_YEARS, as draw.py
+    Runs in the runner's python (pandas, numpy); needs calib_draw.py next to it.
 
 Why: phase 1 (calib_draw.py + calib_pull.py bodies) is calibrated to the occupation's employment, but the checks drop postings that are not
 missing at random (the occupation check drops miscoded postings, the gate drops postings with no task sentence) and the employer check moves
@@ -80,18 +82,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out"); ap.add_argument("N", nargs="?", type=int, default=4000)
     ap.add_argument("--pull", required=True); ap.add_argument("--employer-check"); ap.add_argument("--seed", default="0")
-    a = ap.parse_args(); out = a.out.rstrip("/"); os.makedirs(out, exist_ok=True); pull = a.pull.rstrip("/")
-    assert not os.path.exists(out + "/sentences.jsonl"), "already drawn"
-    years = [int(x) for x in os.environ.get("OCC_YEARS", "2021,2026").split(",")]; tag = os.environ.get("OCC_TAG", "calib")
+    ap.add_argument("--phasea", default=os.environ.get("OCC_PHASEA"), help="phase A prefix; <prefix><year>/sentences.jsonl (env OCC_PHASEA)")
+    ap.add_argument("--tag", default=os.environ.get("OCC_TAG", "calib")); ap.add_argument("--years", default=os.environ.get("OCC_YEARS", "2021,2026"))
+    a = ap.parse_args(); out = a.out.rstrip("/"); pull = a.pull.rstrip("/")
+    if not a.phasea: ap.error("give --phasea <prefix> (or set OCC_PHASEA)")
+    if os.path.exists(out + "/sentences.jsonl"): sys.exit(f"STOP: {out}/sentences.jsonl exists (already drawn): move it aside to redraw")
+    os.makedirs(out, exist_ok=True)
+    years = [int(x) for x in a.years.split(",")]; tag = a.tag
     cov = C.plain(pd.read_parquet(f"{pull}/covariates.parquet"))
     E = C.plain(pd.read_parquet(a.employer_check)) if a.employer_check else None
     S, cand, seen, md = [], {}, set(), [f"# Phase 2: re-calibration after the checks\n\nN = {a.N} per year, employer check = {bool(a.employer_check)}\n"]
     for y in years:
         cal = json.load(open(f"{pull}/calib_{y}.json")); T = cal["targets"]
         ph1 = cells(cov[cov.year == y].reset_index(drop=True), T)
-        A = pd.read_json(f"{os.environ['OCC_PHASEA']}{y}/sentences.jsonl", lines=True)
+        A = pd.read_json(f"{a.phasea}{y}/sentences.jsonl", lines=True)
         Tg = A[A.gate == "T"].drop_duplicates(["posting_id", "sentence_index"])
-        O = pd.read_json(f"{os.environ['OCC_PHASEA']}{y}/occupation.jsonl", lines=True)
+        O = pd.read_json(f"{a.phasea}{y}/occupation.jsonl", lines=True)
         surv_ids = set(Tg.posting_id) & set(ph1.id)
         surv_ids -= seen
         d = ph1[ph1.id.isin(surv_ids)].reset_index(drop=True)

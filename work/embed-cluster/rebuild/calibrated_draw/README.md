@@ -1,215 +1,166 @@
 # Calibrated draw of an occupation's postings
 
-A postings sample for one occupation, calibrated to that occupation's **OEWS employment**, as a drop-in replacement for `occ_runner/occ_pull.py`.
+A postings sample for one occupation that stands in for the occupation's **workers**: employers weighted by how many of the occupation's
+workers they employ, matched to the workforce on sector, state and employer size. Drop-in replacement for `occ_runner/occ_pull.py`
+(same output files), plus a phase-2 draw (`calib_refine.py`) that keeps the sample calibrated after the occupation and employer checks.
 
-## Why
-
-`occ_pull.py` takes one posting per employer, so a firm with 5,000 software developers counts the same as a firm with 2. That sample represents
-*employers*, not the occupation's *workers*. The postings-representativeness literature benchmarks against official employment (OEWS) and
-vacancy (JOLTS) statistics on the dimensions those statistics publish: industry, geography, establishment size, plus education and wages as
-checks (Hershbein & Kahn 2018; Carnevale, Jayasundera & Repnikov 2014; Cammeraat & Squicciarini, OECD 2021; OECD LEED 2024/01;
-Turrell et al., NBER w25837; NBER w35697; Atalay et al. 2020/2022). This pipeline matches the margins that OEWS publishes for one occupation.
-
-## Design
-
-| step | what | where |
-|---|---|---|
-| frame | every distinct posting text of the O*NET code, US, Jan 1 – May 8, description > 200 chars; metadata only; company NAICS from `individual_company_ref` (company, else ultimate parent) | `calib_pull.py frame` (Mac, Redivis) |
-| near-dedupe | same employer + normalised title + state + metro within 60 days of the previous one = one posting (Burning Glass rule) | `calib_draw.py` |
-| targets | OEWS (the posting year's May release if cached, else the latest earlier one) for the SOC: NAICS sector shares, state shares (50 + DC), metro-size tier shares (large metro ≥ 1M total employment / other metro / non-metro) if the metro file is cached | `calib_draw.py` |
-| capped raking | weights raked to every margin; employers capped at `--cap` × n expected draws, rows at π ≤ 1; repeat to convergence. Categories with no OEWS target (missing NAICS, missing state, unmatched metro, suppressed cells) are *free*: kept at their frame share | `calib_draw.py` |
-| draw | systematic PPS, exactly n per year, π = n·w/Σw, ordered by sector, employer, state, tier, hash; `pool_rank` is a fresh random order so any prefix is a random subsample of a calibrated sample | `calib_draw.py` |
-| report | `BALANCE.md`: OEWS vs frame vs calibrated draw vs `occ_pull`'s one-per-employer rule replayed on the same frame, per margin (max pp gap, standardised differences); seniority, remote, staffing, employer concentration, Kish deff | `calib_draw.py` |
-| bodies | texts, mapped role, salaries of the drawn postings (sha1 checked), rule-based seniority; written in `occ_pull`'s layout (`<y>_emp.parquet`, `<y>_meta.parquet`, `covariates.parquet` + `naics, sector, tier, w, pi`, `salaries.parquet`) | `calib_pull.py bodies` (Mac, Redivis) |
-
-The draw is **self-weighting**: downstream counts (posting floors, coverage) need no weights. `w` and `pi` are kept in `covariates.parquet`.
-
-What is *not* calibrated: establishment size (OEWS does not publish occupation × size), seniority (no official benchmark), education and wages
-(checks only; posted wages are sparse and selected). These are reported, not targeted.
-
-## Headcount base (recommended): calibrate to who employs the workers, not who posts
-
-Raking to OEWS fixes the margins, but inside each cell an employer's share still follows its posting volume, which tracks turnover and
-recruiting style (job boards and staffing firms post far more than they employ). `calib_pull.py headcount` counts the occupation's US
-employment stock from Revelio profile positions (`individual_position`, active on Jan 1, Revelio sampling weight) per ultimate parent, and
-per state x seniority x NAICS-2. `calib_draw.py` options:
-
-| option | effect |
-|---|---|
-| `--base headcount` | each employer's total base weight = its profile headcount (floor `--hc-floor`, 1 worker), spread over its postings; then raking + caps |
-| `--size-target` | rake to the stock's employer-size bins (1-9, 10-99, 100-999, 1k-9.9k, 10k+ software developers): posting employers stand in for the ~27-29% of headcount at employers that did not post in the window (mostly small ones) |
-| `--sector-target profiles` | sector target = the stock's **firm**-NAICS mix, the same coding as the frame. OEWS codes **establishments** (HQ offices are 55, Amazon's tech offices are not retail), so firm-NAICS postings cannot match OEWS sector shares without distorting employers (Amazon squeezed into retail's 0.5%). The OEWS gap is still reported (`sector_oews`) |
-| `--seniority` | rake postings' seniority (Revelio 1-7, same scale as profiles) to the stock. Use when the claim is "tasks of the occupation's workers"; leave off for "what employers ask for" |
-| `--name` | separate outputs (`draw_<name>_<y>.parquet`, `BALANCE_<name>.md`; `bodies --name` writes into `<out>/<name>/`) |
-
-Recommended: `--base headcount --cap 0.02 --sector-target profiles --size-target` (+ `--seniority` for the worker-stock claim). The cap is 2%
-because the largest employers hold ~2-3% of the stock each (Amazon 3.3% in 2026).
-
-## Run
+## Quickstart
 
 ```bash
 cd work/embed-cluster/rebuild/calibrated_draw
-OUT=/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/sdev_15-1252
-UV="uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow --with openpyxl --with numpy"
-$UV python calib_pull.py frame $OUT 15-1252.00          # ~1 min per year on Redivis
-$UV python calib_pull.py headcount $OUT 15-1252.00      # ~20 s per year on Redivis
-$UV python calib_draw.py $OUT --base headcount --cap 0.02 --sector-target profiles --size-target --name hc_full   # seconds; BALANCE_hc_full.md
-$UV python calib_pull.py bodies $OUT --name hc_full     # ~6 Redivis queries per year; occ_pull files in $OUT/hc_full/
-uv run --no-project --with pandas --with numpy --with pytest --with openpyxl --with pyarrow python -m pytest -q test_calib.py
+./calib.sh occ /Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/hr_13-1071 13-1071.00              # all postings  -> hc_full/
+./calib.sh occ /Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/hr_13-1071 13-1071.00 --salaried   # salaried only -> hc_full_sal/
 ```
 
-Then point the occupation's `pull/` at `$OUT` (the four `occ_pull` files are there).
+Runs on the Mac (the Redivis queries run on Redivis; the draw is pandas on metadata, seconds). Each step is skipped when its output exists,
+so rerunning is safe; `--force-draw` redraws and refetches only texts not already in hand. About 5–15 minutes per occupation, mostly the
+text fetch. Prints the head of the balance report when the draw is done.
 
-## OEWS files
+| you want | command |
+|---|---|
+| the draw, no texts yet | `./calib.sh occ <out> <code> --no-bodies` |
+| copy the sample into a runner tag's `pull/` | `./calib.sh occ <out> <code> --pull-dir <occ_runs>/<tag>/pull` (refuses to overwrite) |
+| take soc + years from an `occ_runs` tag | `./calib.sh occ --tag <tag>` |
+| phase 2 after phase A (skampere3) | see [Phase 2](#phase-2-after-the-occupation-and-employer-checks) |
+| uniform vs one-per-employer vs calibrated, R replicates | `./calib.sh replicates <out> --reps 100` → `REPLICATES.md` |
+| unit tests | `./calib.sh test` |
 
-Read from `/Users/jenniferwang/PhD/tasknet/onet/cache/population/oesm<yy>{nat,st,in4,ma}/`. BLS refuses scripted downloads (403), so get
-`https://www.bls.gov/oes/special-requests/oesm25ma.zip` (metro tier) and, for a year-matched 2021 benchmark, `oesm21nat.zip`, `oesm21st.zip`,
-`oesm21in4.zip`, `oesm21ma.zip` in a browser and unzip each into a folder of the same name in that cache. Without them, the metro tier is
-reported but not calibrated and 2021 uses May 2025 targets (both noted in `BALANCE.md`).
+`<code>` is the 8-character O*NET code Revelio uses (`15-1252.00`).
 
-`bodies` also leaves `<y>_x.parquet` (job_id → mapped role, salary fields) so a rerun of the covariates does not refetch.
+### Outputs (`<out>/`)
 
-## First run: Software Developers (15-1252), 2026-12-15
+| file | what |
+|---|---|
+| `frame_<y>.parquet` | every distinct posting text in the window, metadata only (`salary_posted` flag, company NAICS) |
+| `headcount_<y>.parquet`, `headcount_cells_<y>.parquet` | the occupation's worker stock from Revelio profiles, per parent employer / per state × seniority × NAICS-2 |
+| `draw_<name>_<y>.parquet` | the 12,000 drawn postings per year, with `w`, `pi`, `pool_rank` |
+| `BALANCE_<name>.md`, `balance_<name>_<y>.json`, `targets_<name>_<y>.json` | targets vs frame vs draw vs the one-per-employer rule, per margin; fallbacks applied |
+| `<name>/` | `occ_pull` layout for the runner: `<y>_emp.parquet` (texts), `<y>_meta.parquet`, `covariates.parquet`, `salaries.parquet`; plus `calib_<y>.json` + `headcount_<y>.parquet` for phase 2 |
 
-Output: `/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/sdev_15-1252/` (frames, draws, `BALANCE.md`; bodies not fetched yet).
-OEWS May 2025 for both years (no 2021 or metro files cached), n = 12,000 per year, cap 1% (120 per employer).
+`<name>` is `hc_full`, or `hc_full_sal` with `--salaried`. The sample is self-weighting: downstream counts need no weights. Any prefix
+of `pool_rank` is a random subsample of a calibrated sample.
 
-| | 2021 | 2026 |
+## What is calibrated
+
+| | target | source |
 |---|---|---|
-| frame texts → after near-dedupe | 184,716 → 162,798 | 317,985 → 271,240 |
-| employers in draw (one-per-employer rule: 12,000) | 6,044 | 6,091 |
-| sector, max gap to target: frame / one-per-employer / calibrated | 19.5 / 18.1 / 0.01 pp | 19.0 / 15.5 / 0.01 pp |
-| state, max gap to target: frame / one-per-employer / calibrated | 5.0 / 7.6 / 0.19 pp | 11.4 / 17.9 / 0.55 pp |
-| Kish deff of the calibration weights | 1.63 | 1.74 |
+| base weight | each employer = its number of workers in the occupation, spread evenly over its postings | Revelio profiles active Jan 1 of the posting year (Revelio sampling weights), per ultimate parent |
+| **sector** (2-digit NAICS) | the workforce's sector mix | same profiles, **firm** NAICS (the coding the postings carry) |
+| **state** (50 + DC) | state shares of the occupation's employment | OEWS (May release of the posting year if cached, else the latest earlier) |
+| **employer size** (1–9, 10–99, 100–999, 1k–9.9k, 10k+ workers in the occupation) | share of the workforce at each size | same profiles |
+| cap | no employer above 2% of the sample; no posting above inclusion probability 1 | — |
 
-What the frame looks like against OEWS:
-- **Sector 56 (admin & support, incl. staffing) is 23% of postings vs 3.7% of employment**; sector 54 is 25–28% vs 41%. The one-per-employer
-  rule keeps 12–13% in 56. Calibration fixes both.
-- **Texas is 19% of 2026 postings vs 9.7% of employment** (25% under one-per-employer); Washington and California are under-posted.
-- **Sector 55 (management of companies, 6.1% of OEWS) cannot be targeted**: OEWS codes HQ *establishments* as 55, Revelio codes *firms* by
-  their main business, so only 135–239 postings say 55. It is freed (kept at frame share) and the other sectors are renormalised.
-- **Job boards and aggregators appear as employers** (DHI Group, "Jobs via Dice", Lensa; staffing firms Net2Source, Synergistic IT): ~10% of the
-  2026 frame; each hits the 1% cap in the draw. Open decision: keep (capped) or drop from the frame.
+Each year is drawn separately (Jan 1 – May 8 window, 12,000 postings). Before raking, exact and near duplicates are removed (same employer +
+normalised title + state + metro within 60 days = one posting).
 
-## Second run: headcount base (15-1252, 2026-12-15)
+**Reported, not targeted:** sector by OEWS (establishment-coded, can't be matched by firm-coded postings: gap 23–25pp for Software
+Developers), seniority (see [Decisions](#decisions)), required years of experience, remote share, staffing share, employer concentration,
+salary. Metro size is supported but needs the OEWS metro file (see [Configuration](#configuration)).
 
-Profile stock: 1.85M (2021) / 2.37M (2026) weighted US positions at 173k / 222k parent employers; ~10% have no employer match. Employers that
-posted in the window hold 74% (2021) / 71% (2026) of the employer-matched headcount. Gaps of the calibrated draw (2021 / 2026; targeted
-margins in bold):
-
-| draw | sector | sector vs OEWS | state | employer size | seniority | employers | Kish deff |
-|---|---|---|---|---|---|---|---|
-| postings base (`BALANCE.md`) | **0.01** (OEWS) | — | **0.19 / 0.55** | 9.8 / 10.3 | 2.5 / 24.0 | 6,044 / 6,091 | 1.6 / 1.7 |
-| headcount, OEWS sector (`hc`) | **0.01** (OEWS) | — | **0.30 / 0.31** | 16.5 / 16.6 | 4.5 / 27.6 | 4,025 / 4,196 | 4.7 / 7.0 |
-| headcount + profile sector + size (`hc_full`) | **0.01** (profiles) | 23.5 / 24.5 | **0.26 / 0.33** | **0.13 / 0.32** | 2.8 / 25.9 | 6,140 / 6,274 | 3.6 / 5.2 |
-| `hc_full` + seniority (`hc_full_sen`) | **0.01** (profiles) | 23.5 / 24.5 | **0.25 / 0.23** | **0.24 / 0.20** | **0.9 / 0.3** | 6,127 / 6,122 | 3.6 / 6.9 |
-
-- The postings base under-represents big employers (10k+ developers: 3-4% of the draw vs 14-15% of the stock) and gives 15-19% of the draw to
-  employers with no profiles at all (job boards, staffing). Headcount base: ~1%. Top employers of `hc_full`: Microsoft/Alphabet, Amazon, Meta,
-  IBM, Oracle, Apple, JPMorgan, US government, Capital One.
-- Headcount base without the size target over-samples 1k-9.9k employers (35% vs 24%) and under-samples 1-9 (5% vs 21%): small employers
-  rarely post in a 4-month window. The size target fixes it.
-- Firm vs establishment NAICS: the stock is 35% sector 51 and 17-18% sector 54 by firm NAICS; OEWS (establishments) says 21% and 41%. No draw
-  can match both; `hc_full` matches the firm coding and reports the OEWS gap.
-- 2026 posting seniority is much more senior than the stock (level 3: 48% of postings vs 27% of workers; level 2: 26% vs 48%); in 2021 the two
-  agree within 3pp. Either junior hiring fell or the posting classifier shifted; `--seniority` closes it at a deff cost (6.9 in 2026).
-
-## Any occupation: `calib_occ.py` and the fallback rules
-
-```bash
-uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow --with openpyxl --with numpy \
-  python calib_occ.py /Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/<name> <O*NET code> [--years 2021,2026] [--no-bodies] [--pull-dir DIR]
-# or: python calib_occ.py --tag <occ_runs tag>     (soc + years from eval/occ_runs/<tag>/config.json)
-```
-
-frame → headcount → `calib_draw.py --preset hc_full` → bodies, each step skipped when its output exists. `--pull-dir` copies the four
-`occ_pull` files into an `occ_runs/<tag>/pull/` folder and refuses to overwrite. Rules applied per year (declared 2026-12-15 before the
-cross-occupation tests) and written into `BALANCE_hc_full.md`:
+**Fallback rules**, applied per year and written into `BALANCE_<name>.md` (declared before the cross-occupation tests):
 
 | situation | rule |
 |---|---|
-| O*NET code OEWS does not publish | targets from the detailed SOC, else its broad group (XX-XXX0), else its minor group (XX-XX00) |
-| no postings under the code | STOP with a message (e.g. 43-5052.00 Postal Service Mail Carriers has none in Revelio) |
-| > 1.5M raw postings in a window | frame = uniform hash subsample of distinct texts (`frame_keep` column) |
-| profile coverage < 0.25 raw profile positions per OEWS job | profiles too thin: postings base + OEWS sector, no size/seniority target |
-| frame smaller than 2n | n = half the (near-deduped) frame |
-| too few employers for the cap | cap raised ×1.25 until employer capacity ≥ n/0.9 |
-| raking does not converge (margins + caps jointly infeasible) | cap raised ×1.5 and re-raked, up to no cap; margins are never relaxed |
-| a margin category the frame cannot supply | freed (kept at frame share), others renormalised |
-| any row with π > 1 | standard certainty-unit capping (iterated) |
+| O*NET code OEWS doesn't publish | targets from the detailed SOC, else its broad group (XX-XXX0), else its minor group (XX-XX00) |
+| no postings under the code | STOP with a message (e.g. 43-5052.00 Postal Service Mail Carriers) |
+| > 1.5M raw postings in a window | frame = uniform hash subsample of distinct texts (`frame_keep`) |
+| profiles too thin (< 0.25 profile positions per OEWS job) | postings base + OEWS sector, no size target |
+| frame smaller than 2n | n = half the near-deduped frame |
+| too few employers for the cap | cap raised ×1.25 until feasible |
+| raking doesn't converge | cap raised ×1.5, up to no cap; targets are never relaxed |
+| a target category the frame can't supply | freed (kept at frame share), the rest renormalised |
 
-Cross-occupation tests (`calibrated_draw_runs/gen_test/`, no bodies):
+## Pipeline
 
-| occupation | frame 2021 / 2026 | path taken | max gap after draw (sector / state) |
-|---|---|---|---|
-| 35-9021.00 Dishwashers | 26k / 25k | profile coverage 0.03 → postings base + OEWS sector | 0.01 / 0.2 pp |
-| 15-2021.00 Mathematicians | 160 / 407 | n = 80 / 203 (half the frame); many thin sectors and states freed | 0.5–1.3 / 2.5–3.1 pp |
-| 15-1243.01 Data Warehousing Specialists | 31k / 74k | O*NET-only code → SOC 15-1243 targets; headcount base | 0.01 / 0.1–0.2 pp |
-| 33-9093.00 Transportation Security Screeners | 205 / 574 | coverage 0.02 → postings base; cap raised to 5.9% / 9.2% (few employers) | 0.0 / 0.9–2.8 pp |
-| 43-5052.00 Postal Service Mail Carriers | 0 | STOP: no postings under the code | — |
-| 13-1071.00 HR Specialists (full run, bodies) | 90k / 100k | headcount base (coverage ~1.0) | 0.01 / 0.3 pp (one-per-employer: 9.5–9.8 / 3.1–10.4) |
+| step | script | where |
+|---|---|---|
+| frame: metadata of every distinct posting text; company NAICS from `individual_company_ref`; deterministic | `calib_pull.py frame` | Mac → Redivis, ~1 min/year |
+| headcount: worker stock from `individual_position` | `calib_pull.py headcount` | Mac → Redivis, ~20 s/year |
+| draw: near-dedupe, targets, capped raking, systematic PPS, balance report | `calib_draw.py` | Mac, seconds |
+| bodies: drawn texts (sha1-checked), mapped role, salaries, rule-based seniority + required years; `occ_pull` layout | `calib_pull.py bodies` | Mac → Redivis, minutes |
+| phase 2: re-calibrate the survivors of the checks and draw N | `calib_refine.py` | wherever phase A ran |
 
-Notes: for small occupations the draw is half the frame, so calibration is nominal (sampling noise dominates). Revelio's code can be noisy
-for some occupations (33-9093 postings are mostly private security firms, not TSA): that is a coding problem, not a sampling one; see
-`eval/SOC_CODING_REVIEW.md` (task check only as a light filter). Systematic PPS is sensitive to tiny weight changes, so any code change to the
-raking changes which postings are drawn (not their distribution); redraws reuse already-fetched texts (`bodies --force`).
+`calib_occ.py` runs the first four. `calib_draw.py --preset none` exposes the individual choices (`--base postings|headcount`,
+`--sector-target oews|profiles`, `--size-target`, `--seniority`, `--cap`, `--name`) for experiments.
 
-## Final samples (deterministic queries, 2026-12-16)
+## Phase 2: after the occupation and employer checks
 
-Frame queries are deterministic (no `ANY_VALUE`; two pulls of HR 2021 were identical), so these replace the numbers above, which came from
-earlier non-deterministic pulls. All draws: n = 12,000 per year, texts sha1-verified, files match the draw, raking converged. Gaps are max pp
-to the effective target (sector = profile stock).
-
-| sample | frame after near-dedupe 2021 / 2026 | employers | sector | state | employer size | Kish deff | freed |
-|---|---|---|---|---|---|---|---|
-| sdev `hc_full` | 162,787 / 270,978 | 6,112 / 6,300 | 0.01 / 0.01 | 0.32 / 0.18 | 0.09 / 0.12 | 3.6 / 5.2 | — |
-| sdev `hc_full_sal` (salaried 18.3% / 30.3% of texts) | 31,787 / 84,692 | 5,439 / 5,621 | 0.01 / 0.00 | 0.26 / 0.15 | 0.02 / 0.19 | 2.0 / 3.4 | 2021 size 10k+ |
-| HR `hc_full` | 90,174 / 99,988 | 8,121 / 8,514 | 0.01 / 0.01 | 0.17 / 0.51 | 0.29 / 0.19 | 2.4 / 2.7 | — |
-| HR `hc_full_sal` (salaried 40.2% / 41.8%) | 37,403 / 43,722 | 7,354 / 7,493 | 0.01 / 0.01 | 0.22 / 0.18 | 0.07 / 0.14 | 1.9 / 2.1 | — |
-
-Outputs: `/Users/jenniferwang/PhD/tasknet/calibrated_draw_runs/{sdev_15-1252,hr_13-1071}/{hc_full,hc_full_sal}/` (occ_pull layout + `calib_<y>.json`).
-
-## Seniority: reported, not targeted (owner decision 2026-12-16)
-
-Revelio's posting seniority is not stable across years. In Software Developers, the same titles moved up a level between 2021 and 2026:
-"senior software engineer" was 53% level 2 / 41% level 3 in 2021 and 0% / 100% in 2026 (same for sr / lead / staff / senior developer),
-while its median required experience (`rule_years`, from the text) stayed at 5 years. Holding each title's 2021 labels, 2026 would be
-63% level 2 / 22% level 3 (2021 actual 66% / 20%; 2026 actual 37% / 48%). Targeting it to the profile stock would push senior postings
-to "junior", so `hc_full` has no seniority target. Required years show modest real upskilling (Software Developers mean 5.2 → 5.8, 8+ years
-19% → 27%; HR 3.1 → 3.6) and stay a reported covariate: they exist only for fetched texts and have no worker-side counterpart.
-
-## Salaried postings only (`--salaried`)
-
-The frame flags each distinct text with `salary_posted`: some copy has an employer-posted salary (`salary_predicted` false/0 and `salary`
-$20k–$500k, the definition of `occ_runner/salpull/salaried_pull.py`). `calib_draw.py --salaried` (or `calib_occ.py --salaried`) restricts
-the frame to those postings *before* near-dedupe and raking, so the salaried sample is calibrated to the same targets (name `hc_full_sal`).
-Pay-transparency laws concentrate salaried postings in a few states (CO from 2021; CA, WA, NY from 2023): raking restores the state mix
-where salaried postings exist, and states with too few are freed and reported in `BALANCE_hc_full_sal.md`.
-
-## Phase 2: after the occupation check and the employer check (`calib_refine.py`)
-
-The checks run on the drawn postings (GPU, skampere3) and are not missing at random: the occupation check (filed O*NET code scored ≥ 0.5),
-the English filter, template dedupe and the task-sentence gate *drop* postings; the employer check *moves* postings to another employer.
-Taking N at random from the survivors (`draw.py`) would undo the calibration, so the draw is two-phase:
-
-1. phase 1 = the calibrated draw above (12,000 per year, enough for the filter losses), fetched with `bodies` (which also writes
-   `calib_<y>.json` and `headcount_<y>.parquet` into the pull folder);
-2. phase A (and, optionally, the employer check) run on the phase-1 postings as now;
-3. `calib_refine.py` replaces the draw step: survivors = postings with ≥ 1 task sentence (draw.py's rule), base weight = phase-1 target
-   weight / phase-1 inclusion probability, employer swaps applied (cap + headcount rescale when the checked name matches a Revelio parent),
-   re-raked to phase 1's targets, systematic PPS of N. Same outputs as draw.py (`sentences.jsonl`, `cand.json`) plus `REFINE.md`
-   (survival by category = who the checks removed; gaps before and after).
+The checks drop or move postings non-randomly (the occupation check drops miscoded ones, the gate drops those without task sentences, the
+employer check moves postings to another employer), so drawing N at random from the survivors (`draw.py`) would undo the calibration.
+`calib_refine.py` replaces the draw step: survivors = phase-1 postings with ≥ 1 task sentence, base weight = phase-1 `w / pi`, employer-check
+swaps applied (with a headcount rescale when the checked name matches a Revelio parent), re-raked to phase 1's targets, systematic PPS of N.
+Same outputs as `draw.py` (`sentences.jsonl`, `cand.json`) plus `REFINE.md` (survival by category; gaps before and after).
 
 ```bash
-# where phase A ran (env as draw.py): replaces  python draw.py <run dir> 4000
-OCC_PHASEA=<occ>/phaseA/ OCC_TAG=<tag> OCC_YEARS=2021,2026 python calib_refine.py <run dir> 4000 --pull <occ>/pull [--employer-check <run>/employer_check.parquet]
+# where phase A ran, in place of:  python draw.py <run dir> 4000
+python calib_refine.py <run dir> 4000 --pull <occ>/pull --phasea <occ>/phaseA/ --tag <tag> [--employer-check <run>/employer_check.parquet]
+# (--phasea/--tag/--years also read OCC_PHASEA / OCC_TAG / OCC_YEARS, as draw.py)
 ```
 
-Without `--employer-check` the employer check can still run after the draw as it does now (it then only relabels, for firm joins). To
-let it shape the draw, run it on the phase-1 postings first (a `cand.json` listing all of them) and pass its parquet. A category that loses
-too many postings to the checks cannot be restored (fewer survivors than its target needs): it is freed and named in `REFINE.md`; a larger
-phase 1 fixes it.
+To let the employer check shape the draw, run it on the phase-1 postings first and pass its parquet; without it, the check can still run
+after the draw (relabelling only). A category the checks drain below its target is freed and named in `REFINE.md`; a larger phase 1 fixes it.
+Simulated test (a filter biased against staffing, Texas, no-profile employers): survivors 4.5–5pp off on sector and 3–3.9pp on state → the
+refined 4,000 were 0.1pp (sector) and 0.5pp (state).
 
-Simulated test (Software Developers phase 1, a filter keeping staffing at 40%, Texas at 50%, no-profile employers at 30%, sector 51 at 90%,
-the rest at 75%): survivors were 4.5–5.0 pp off on sector and 3.0–3.9 pp on state; the refined 4,000 were 0.1 / 1.3 pp (sector; 2026's
-gap is staffing, too few survivors) and 0.5 pp (state).
+## Configuration
+
+| env var | default | what |
+|---|---|---|
+| `CALIB_REDIVIS_ENV` | `~/PhD/tasknet/onet/.env` | `.env` holding `REDIVIS_API_TOKEN` (never printed) |
+| `CALIB_OEWS_DIR` | `~/PhD/tasknet/onet/cache/population` | OEWS files: `oesm<yy>{nat,st,in4}/` (+ `ma/` for metro size) |
+| `CALIB_SENIORITY_RULE_DIR` | main checkout `work/embed-cluster/recover` | `seniority_rule.py` (rule-based seniority, required years) |
+| `CALIB_ROOT` | `~/PhD/tasknet/calibrated_draw_runs` | output root for `occ --tag` |
+| `CALIB_OCC_RUNS` | main checkout `rebuild/eval/occ_runs` | runner tags for `occ --tag` |
+
+BLS refuses scripted downloads (403). For metro size and a year-matched 2021 benchmark, download in a browser and unzip into folders of
+the same name in `CALIB_OEWS_DIR`: `oesm25ma.zip`, and `oesm21nat.zip`, `oesm21st.zip`, `oesm21in4.zip`, `oesm21ma.zip`
+(`https://www.bls.gov/oes/special-requests/`). Without them, metro size is reported but not targeted and 2021 uses May 2025 targets.
+
+## Results
+
+Final samples (deterministic queries, 2026-12-16; n = 12,000 per year, texts sha1-verified, all converged). Gaps: max pp to the target
+(sector and size: profile stock; state: OEWS among postings with a known state).
+
+| sample | frame after near-dedupe 2021 / 2026 | employers | sector | state | employer size | Kish deff |
+|---|---|---|---|---|---|---|
+| Software Developers `hc_full` | 162,787 / 270,978 | 6,112 / 6,300 | 0.01 / 0.01 | 0.32 / 0.18 | 0.09 / 0.12 | 3.6 / 5.2 |
+| Software Developers `hc_full_sal` (18% / 30% of texts salaried) | 31,787 / 84,692 | 5,439 / 5,621 | 0.01 / 0.00 | 0.26 / 0.15 | 0.02 / 0.19¹ | 2.0 / 3.4 |
+| HR Specialists `hc_full` | 90,174 / 99,988 | 8,121 / 8,514 | 0.01 / 0.01 | 0.17 / 0.51 | 0.29 / 0.19 | 2.4 / 2.7 |
+| HR Specialists `hc_full_sal` (40% / 42% salaried) | 37,403 / 43,722 | 7,354 / 7,493 | 0.01 / 0.01 | 0.22 / 0.18 | 0.07 / 0.14 | 1.9 / 2.1 |
+
+¹ 2021: too few salaried postings from 10k+ employers; that bin is freed.
+
+Compared with a uniform random sample of the same frame (its expected shares), the calibrated draw closes the largest gaps to the workforce:
+
+| max gap, pp (2021 / 2026) | uniform | `hc_full` |
+|---|---|---|
+| Software Developers sector | 20.7 / 20.6 (staffing + job boards 23% of postings vs 2.3% of jobs) | 0.01 / 0.01 |
+| Software Developers state | 4.5 / 9.7 (Texas 19% of 2026 postings vs 9.7% of jobs) | 0.3 / 0.2 |
+| Software Developers employer size | 10.8 / 11.7 (10k+ employers 3.5% vs 13–15%) | 0.25 / 0.28 |
+| Software Developers largest employer | Dice/DHI 9.0% / 6.9% | 2.0% (cap) |
+| HR sector / state / size | 4.4 / 2.9, 2.7 / 7.5, 7.7 / 9.0 | ≤ 0.03, ≤ 0.5, ≤ 0.8 |
+
+The one-per-employer rule (`occ_pull.py`) is 15–18pp off on sector and 8–18pp on state for Software Developers (in every
+`BALANCE_*.md`). Cross-occupation tests (no texts): Dishwashers took the thin-profile fallback (0.03 profiles per job; gaps 0.01 / 0.2pp);
+Mathematicians (160 / 407 postings) drew half the frame (gaps up to 1.3 / 3.1pp: noise dominates); Data Warehousing Specialists
+(O*NET-only code → SOC 15-1243 targets) 0.01 / 0.2pp; TSA screeners raised the cap to 5.9% / 9.2% (few employers); Postal mail carriers
+have no Revelio postings (STOP). Also built with `hc_full`: Editors, Office Clerks, Registered Nurses, Market Research Analysts, Cashiers,
+Personal Financial Advisors (`calibrated_draw_runs/<name>/`).
+
+## Decisions
+
+- **Headcount base (2026-12-15).** Weighting by posting volume over-weights job boards, staffing firms and high-turnover employers;
+  the base weight follows each employer's workers instead. Employers that posted in the window hold 71–74% of the Software Developers
+  workforce; the employer-size target stands in for the small employers that didn't post.
+- **Sector from profiles, not OEWS (2026-12-15).** OEWS codes establishments (HQ offices are sector 55; Amazon's tech offices aren't
+  retail); Revelio codes whole firms. No draw can match both; `hc_full` matches the firm coding and reports the OEWS gap.
+- **No seniority target (2026-12-16).** Revelio relabelled posting seniority in 2026: "senior software engineer" was 53% level 2 / 41%
+  level 3 in 2021 and 0% / 100% in 2026 (same for sr / lead / staff / senior developer), while its median required experience stayed at
+  5 years. Holding each title's 2021 labels, 2026 would be 63% level 2 / 22% level 3 (2021: 66% / 20%; 2026 actual: 37% / 48%), so
+  targeting it would push senior postings to "junior". Required years (from the text) show modest real upskilling (Software Developers
+  mean 5.2 → 5.8, 8+ years 19% → 27%; HR 3.1 → 3.6) and are reported in `covariates.parquet` (`rule_years`).
+- **Salaried samples (2026-12-16).** `--salaried` restricts the frame to postings with an employer-posted salary (`salary_predicted`
+  false/0, salary $20k–$500k, as `occ_runner/salpull/salaried_pull.py`) before deduplication and raking, so the same targets apply.
+  Pay-transparency laws (CO 2021; CA, WA, NY 2023) concentrate them in a few states; raking restores the state mix where they exist.
+- **Reproducibility.** Frame queries are deterministic (two pulls of HR 2021 identical). Systematic PPS is sensitive to tiny weight
+  changes, so any change to the raking changes which postings are drawn (not their distribution); redraws reuse fetched texts.

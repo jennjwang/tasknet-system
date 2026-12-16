@@ -1,25 +1,21 @@
-"""Redivis side of the calibrated draw (2026-12-15). MAC STEP, like occ_pull.py (Redivis is reached from the Mac with uv; the queries run on
-Redivis, free). Two subcommands, run in this order around calib_draw.py:
+"""Redivis side of the calibrated draw. MAC STEP (queries run on Redivis; the Mac only receives metadata and the drawn texts).
+Run in this order (calib_occ.py does all of it):
 
-  frame  <out> <O*NET code> [--years 2021,2026]
-         (each text carries salary_posted: some copy has an employer-posted salary, salary_predicted false/0 and salary 20k-500k)
-         Every posting of the occupation in the window, METADATA ONLY: Revelio postings table, the O*NET code, United States, description
-         > 200 characters, window Jan 1 - May 8 of each year (as occ_pull.py), one row per distinct text (id = sha1 of the text), joined to
-         individual_company_ref for the company's NAICS (posting company, else its ultimate parent). Writes <out>/frame_<year>.parquet.
-         Software Developers: ~185k texts (2021), ~318k (2026); about a minute per year.
-  bodies <out> [--years 2021,2026]
-         After calib_draw.py: the texts, mapped role and salaries of the drawn postings (by job_id; the text's sha1 must equal id), plus the
-         rule-based seniority. Writes occ_pull.py's layout so occ_launch / occ_run use it unchanged: <out>/<year>_emp.parquet,
-         <out>/<year>_meta.parquet, <out>/covariates.parquet (with naics, sector, tier, w, pi added), <out>/salaries.parquet.
+  frame     <out> <O*NET code>   every distinct posting text of the occupation in each window (US, Jan 1 - May 8, description > 200 chars),
+                                 METADATA ONLY, with the company's NAICS (individual_company_ref: posting company, else its ultimate parent)
+                                 and salary_posted (some copy has an employer-posted salary: salary_predicted false/0, salary $20k-$500k).
+                                 Deterministic (lowest job_id copy per text). -> <out>/frame_<y>.parquet. Software Developers: ~1 min/year.
+  headcount <out> <O*NET code>   the occupation's employment stock from Revelio profiles (individual_position, US, active on Jan 1, Revelio
+                                 sampling weight): per ultimate parent -> headcount_<y>.parquet; per state x seniority x NAICS-2 ->
+                                 headcount_cells_<y>.parquet. ~20 s/year.
+  (calib_draw.py runs here)
+  bodies    <out> --name <draw>  texts (sha1-checked against id), mapped role and salaries of the drawn postings, plus rule-based seniority and
+                                 required years (seniority_rule.py). Writes occ_pull.py's layout into <out>/<draw>/ so occ_launch / occ_run use
+                                 it unchanged: <y>_emp.parquet, <y>_meta.parquet, covariates.parquet, salaries.parquet; plus calib_<y>.json
+                                 and headcount_<y>.parquet for calib_refine.py. A redraw reuses texts already fetched.
 
-  headcount <out> <O*NET code> [--years 2021,2026]
-         The occupation's employment STOCK from Revelio profile positions (individual_position): US positions with the O*NET code active on
-         Jan 1 of each year (startdate <= date, no enddate or enddate > date), raw count and Revelio's sampling-weighted count (SUM(weight)).
-         Writes <out>/headcount_<year>.parquet (per ultimate parent rcid) and <out>/headcount_cells_<year>.parquet (per state x seniority x NAICS 2-digit).
-         Used by `calib_draw.py --base headcount` (employer base weights) and `--seniority` (seniority target).
-
-Nothing existing is overwritten (--force to redo a step). The Redivis token is read with dotenv_values and never printed.
-uv run --no-project --with redivis --with python-dotenv --with pandas --with pyarrow python calib_pull.py frame <out> 15-1252.00
+Common flags: --years 2021,2026, --force (redo; nothing is overwritten otherwise). The Redivis token is read from CALIB_REDIVIS_ENV
+(a .env file with REDIVIS_API_TOKEN) and never printed. Run through ./calib.sh pull ... (supplies the uv dependencies).
 """
 from __future__ import annotations
 
@@ -36,8 +32,8 @@ import pandas as pd
 FULL = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.postings_cosmos_individual:19y0"
 POS = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.individual_position:8xgp"
 CREF = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.individual_company_ref:grsx"
-ENV = "/Users/jenniferwang/PhD/tasknet/onet/.env"
-SR_DIR = "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/recover"   # seniority_rule.py, as occ_pull.py
+ENV = os.environ.get("CALIB_REDIVIS_ENV", "/Users/jenniferwang/PhD/tasknet/onet/.env")
+SR_DIR = os.environ.get("CALIB_SENIORITY_RULE_DIR", "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/recover")   # seniority_rule.py, as occ_pull.py
 BATCH = 2000
 SAL_MIN, SAL_MAX = 20_000, 500_000   # employer-posted salary = salary_predicted false/0 and salary in this range (as salpull/salaried_pull.py)
 POSTED_SALARY = (f"(CAST(salary_predicted AS STRING) IN ('false', '0', '0.0') AND SAFE_CAST(salary AS FLOAT64) BETWEEN {SAL_MIN} AND {SAL_MAX})")
@@ -151,9 +147,9 @@ def do_bodies(a):
                       "metro", "remote", "staffing", "seniority", "mapped_role", "rule_level", "rule_years", "naics", "sector", "tier", "w", "pi"]
                      + [c for c in ("emp_h", "emp_size", "salary_posted") if c in d.columns]])
         # phase-2 inputs (calib_refine.py runs from this folder alone): the targets actually raked to and the draw settings, + the headcount table
-        B = json.load(open(f"{src}/balance_{sfx}{y}.json")); rk = B["rake"]
+        bal = json.load(open(f"{src}/balance_{sfx}{y}.json")); rk = bal["rake"]
         json.dump({"year": y, "name": a.name, "targets": rk["effective_targets"], "n": rk.get("n"), "cap": rk.get("cap"), "base": rk.get("base"),
-                   "sector_target": rk.get("sector_target"), "salaried": B.get("salaried"), "state_targets_from": "OEWS", "rules": rk.get("rules", [])},
+                   "sector_target": rk.get("sector_target"), "salaried": bal.get("salaried"), "state_targets_from": "OEWS", "rules": rk.get("rules", [])},
                   open(f"{dst}/calib_{y}.json", "w"), indent=1)
         if os.path.exists(f"{src}/headcount_{y}.parquet"): shutil.copy(f"{src}/headcount_{y}.parquet", f"{dst}/headcount_{y}.parquet")
     if os.path.exists(f"{dst}/covariates.parquet") and not a.force: print("covariates exist"); return
@@ -165,7 +161,7 @@ def main():
     ap = argparse.ArgumentParser(); sp = ap.add_subparsers(dest="cmd", required=True)
     f = sp.add_parser("frame"); f.add_argument("out"); f.add_argument("soc")
     h = sp.add_parser("headcount"); h.add_argument("out"); h.add_argument("soc")
-    b = sp.add_parser("bodies"); b.add_argument("out"); b.add_argument("--name", default="", help="draw name from calib_draw.py --name")
+    b = sp.add_parser("bodies"); b.add_argument("out"); b.add_argument("--name", default="hc_full", help="draw name from calib_draw.py (default hc_full)")
     for p in (f, h, b): p.add_argument("--years", default="2021,2026"); p.add_argument("--force", action="store_true")
     a = ap.parse_args(); a.out = a.out.rstrip("/"); a.years = [int(v) for v in a.years.split(",")]; os.makedirs(a.out, exist_ok=True)
     {"frame": do_frame, "headcount": do_headcount, "bodies": do_bodies}[a.cmd](a)

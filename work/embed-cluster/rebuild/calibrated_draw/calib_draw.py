@@ -1,29 +1,26 @@
-"""Calibrated draw of one occupation's postings (2026-12-15). LOCAL STEP, light (pandas on a few hundred thousand metadata rows; no models, no
-Redivis): reads <out>/frame_<year>.parquet written by `calib_pull.py frame`, writes <out>/draw_<year>.parquet, <out>/targets_<year>.json,
-<out>/balance_<year>.json and <out>/BALANCE.md. Then `calib_pull.py bodies` fetches the drawn texts.
+"""Calibrated draw of one occupation's postings. LOCAL, light: pandas on the metadata frame, no models, no Redivis.
 
-Why: occ_pull.py takes one posting per employer, so every employer counts the same and the sample represents employers, not the occupation's
-workers. The postings literature (Hershbein & Kahn; Carnevale et al. 2014; OECD 2021/2024; Turrell et al.; NBER w35697) checks postings against
-official employment (OEWS) on industry, geography and establishment size. Here the frame is calibrated to the occupation's OEWS employment and
-the draw is self-weighting, so downstream counts (posting floors, coverage) need no weights.
+Reads <out>/frame_<y>.parquet and <out>/headcount{,_cells}_<y>.parquet (from calib_pull.py frame / headcount) and writes, per draw name
+(default hc_full): <out>/draw_<name>_<y>.parquet, targets_<name>_<y>.json, balance_<name>_<y>.json and BALANCE_<name>.md. Then
+`calib_pull.py bodies --name <name>` fetches the drawn texts.
 
-Steps, per year:
-  1 near-duplicates: postings with the same employer, normalised title, state and metro posted within NEAR_DAYS of the previous one are one
-    posting (Burning Glass's dedup rule: same employer, title and location within 60 days); the one with the smallest hash is kept.
-  2 cells: OEWS sector from the company's NAICS (Revelio individual_company_ref, posting company then ultimate parent); state (50 + DC);
-    metro-size tier (large metro / other metro / non-metro) when the OEWS metro file is in the cache. Values with no OEWS target (missing
-    NAICS, missing state, unmatched metro, a suppressed OEWS cell) are FREE: they keep their frame share and are not calibrated.
-  3 capped raking: weights start at 1 per posting and are raked (iterative proportional fitting) to the OEWS shares of every margin; after
-    each sweep, employers whose expected draw n*w/sum(w) exceeds CAP*n are scaled down to the cap and rows are capped at inclusion
-    probability 1; repeat until margins are within TOL and the caps hold (or MAX_ITER; the residuals are reported either way).
-  4 systematic PPS draw of exactly n rows with inclusion probability pi = n*w/sum(w), rows ordered by sector, employer, state, tier, hash
-    (implicit stratification: every sector, and every employer within a sector, gets its expected count +-1, so the employer cap also
-    holds in the realised draw; states are calibrated in expectation by the raking). pool_rank is a fresh random order of the drawn rows,
-    so any prefix (e.g. the first 1000) is a random subsample of a calibrated sample.
-  5 report: OEWS target vs frame vs calibrated draw vs occ_pull's one-per-employer rule replayed on the same frame, per margin (share
-    differences in pp and standardised differences); plus seniority, remote, staffing, employer concentration and the Kish design effect.
+Default design (--preset hc_full, the owner's choice 2026-12-15; README "What is calibrated"), per year:
+  1 near-dedupe: same employer + normalised title + state + metro within NEAR_DAYS of the previous posting = one posting (Burning Glass rule).
+  2 base weight: each employer's Revelio profile headcount in the occupation (floor --hc-floor), spread evenly over its postings.
+  3 capped raking to: sector (2-digit NAICS) = the profile stock's firm-NAICS mix; state (50 + DC) = OEWS employment shares; employer-size
+    bins = the profile stock's. Employers are capped at --cap x n expected draws (2%), rows at inclusion probability 1. Categories with no
+    target (missing NAICS / state, suppressed OEWS cells) are FREE: kept at their frame share. Categories the frame cannot supply are freed.
+  4 systematic PPS draw of exactly n (pi = n*w/sum w), ordered by sector, employer, state, tier, hash (implicit stratification, so the
+    employer cap also holds in the realised draw). The sample is self-weighting; w and pi are kept. pool_rank = a fresh random order, so any
+    prefix is a random subsample of a calibrated sample.
+  5 report: target vs frame vs draw vs occ_pull's one-per-employer rule replayed on the same frame; seniority, remote, staffing, employer
+    concentration and the Kish design effect described (not targeted).
+Fallbacks (written into BALANCE_<name>.md): profile coverage < MIN_PROFILE_COVER -> postings base + OEWS sector, no size target; frame
+< 2n -> n = half the frame; too few employers -> cap raised; no convergence -> cap relaxed (margins never are).
 
-python calib_draw.py <out dir> [--n 12000] [--cap 0.01] [--years 2021,2026] [--oews DIR] [--large-metro 1000000] [--seed 0]
+    python calib_draw.py <out dir> [--salaried] [--n 12000] [--years 2021,2026] [--force]
+    python calib_draw.py <out dir> --preset none [--base postings|headcount] [--sector-target oews|profiles] [--size-target] [--seniority] [--cap 0.01] --name X
+--seniority exists but is off by owner decision (2026-12-16): Revelio relabelled posting seniority in 2026 (README).
 """
 from __future__ import annotations
 
@@ -38,7 +35,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-OEWS_DIR = "/Users/jenniferwang/PhD/tasknet/onet/cache/population"
+OEWS_DIR = os.environ.get("CALIB_OEWS_DIR", "/Users/jenniferwang/PhD/tasknet/onet/cache/population")   # oesm<yy>{nat,st,in4[,ma]}/
 NEAR_DAYS = 60
 MIN_PROFILE_COVER = 0.25    # raw profile positions per OEWS job below which profile headcount is too thin to weight by (declared 2026-12-15, before testing other occupations)
 MAX_FRAME_FRACTION = 0.5    # n per year is at most this share of the (near-deduped) frame
@@ -368,7 +365,7 @@ def profile_targets(hc: pd.DataFrame, cells: pd.DataFrame) -> dict:
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("out"); ap.add_argument("--n", type=int, default=12000); ap.add_argument("--cap", type=float, default=0.01)
+    ap.add_argument("out"); ap.add_argument("--n", type=int, default=12000); ap.add_argument("--cap", type=float, default=None, help="employer cap, share of n (hc_full 0.02, else 0.01)")
     ap.add_argument("--years", default="2021,2026"); ap.add_argument("--oews", default=OEWS_DIR)
     ap.add_argument("--large-metro", type=int, default=1_000_000); ap.add_argument("--seed", default="0")
     ap.add_argument("--no-near-dedupe", action="store_true"); ap.add_argument("--force", action="store_true")
@@ -380,14 +377,16 @@ def main():
     ap.add_argument("--size-target", action="store_true", help="also rake to the profile stock's employer-size bins (software-developer headcount)")
     ap.add_argument("--hc-floor", type=float, default=1.0, help="headcount given to employers with no profiles (one worker)")
     ap.add_argument("--name", default="", help="output name: draw_<name>_<year>.parquet, balance_<name>_<year>.json, BALANCE_<name>.md")
-    ap.add_argument("--preset", choices=["hc_full"], help="hc_full (owner's choice 2026-12-15): --base headcount --cap 0.02 --sector-target profiles "
-                    "--size-target --name hc_full, falling back per year to postings base + OEWS sector when profile coverage < MIN_PROFILE_COVER")
+    ap.add_argument("--preset", choices=["hc_full", "none"], default="hc_full",
+                    help="hc_full (default; owner's choice 2026-12-15) = --base headcount --cap 0.02 --sector-target profiles --size-target --name hc_full, "
+                    "falling back per year to postings base + OEWS sector when profile coverage < MIN_PROFILE_COVER; none = use the flags as given")
     ap.add_argument("--salaried", action="store_true", help="frame = only postings with an employer-posted salary (frame column salary_posted); "
                     "outputs get the suffix _sal")
     a = ap.parse_args(); out = a.out.rstrip("/")
     if a.preset == "hc_full":
         a.base, a.sector_target, a.size_target = "headcount", "profiles", True
-        a.cap = 0.02 if a.cap == 0.01 else a.cap; a.name = a.name or "hc_full"
+        a.cap = 0.02 if a.cap is None else a.cap; a.name = a.name or "hc_full"
+    if a.cap is None: a.cap = 0.01
     if a.salaried: a.name = (a.name + "_sal") if a.name else "sal"
     sfx = f"{a.name}_" if a.name else ""
     md = [f"# Calibrated draw — balance report{' (' + a.name + ')' if a.name else ''}\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, salaried only = {a.salaried}, "
