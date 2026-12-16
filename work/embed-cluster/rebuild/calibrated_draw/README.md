@@ -130,7 +130,7 @@ cross-occupation tests) and written into `BALANCE_hc_full.md`:
 |---|---|
 | O*NET code OEWS does not publish | targets from the detailed SOC, else its broad group (XX-XXX0), else its minor group (XX-XX00) |
 | no postings under the code | STOP with a message (e.g. 43-5052.00 Postal Service Mail Carriers has none in Revelio) |
-| > 400k raw postings in a window | frame = uniform hash subsample of distinct texts to ~400k (`frame_keep` column) |
+| > 1.5M raw postings in a window | frame = uniform hash subsample of distinct texts (`frame_keep` column) |
 | profile coverage < 0.25 raw profile positions per OEWS job | profiles too thin: postings base + OEWS sector, no size/seniority target |
 | frame smaller than 2n | n = half the (near-deduped) frame |
 | too few employers for the cap | cap raised ×1.25 until employer capacity ≥ n/0.9 |
@@ -153,3 +153,39 @@ Notes: for small occupations the draw is half the frame, so calibration is nomin
 for some occupations (33-9093 postings are mostly private security firms, not TSA): that is a coding problem, not a sampling one; see
 `eval/SOC_CODING_REVIEW.md` (task check only as a light filter). Systematic PPS is sensitive to tiny weight changes, so any code change to the
 raking changes which postings are drawn (not their distribution); redraws reuse already-fetched texts (`bodies --force`).
+
+## Salaried postings only (`--salaried`)
+
+The frame flags each distinct text with `salary_posted`: some copy has an employer-posted salary (`salary_predicted` false/0 and `salary`
+$20k–$500k, the definition of `occ_runner/salpull/salaried_pull.py`). `calib_draw.py --salaried` (or `calib_occ.py --salaried`) restricts
+the frame to those postings *before* near-dedupe and raking, so the salaried sample is calibrated to the same targets (name `hc_full_sal`).
+Pay-transparency laws concentrate salaried postings in a few states (CO from 2021; CA, WA, NY from 2023): raking restores the state mix
+where salaried postings exist, and states with too few are freed and reported in `BALANCE_hc_full_sal.md`.
+
+## Phase 2: after the occupation check and the employer check (`calib_refine.py`)
+
+The checks run on the drawn postings (GPU, skampere3) and are not missing at random: the occupation check (filed O*NET code scored ≥ 0.5),
+the English filter, template dedupe and the task-sentence gate *drop* postings; the employer check *moves* postings to another employer.
+Taking N at random from the survivors (`draw.py`) would undo the calibration, so the draw is two-phase:
+
+1. phase 1 = the calibrated draw above (12,000 per year, enough for the filter losses), fetched with `bodies` (which also writes
+   `calib_<y>.json` and `headcount_<y>.parquet` into the pull folder);
+2. phase A (and, optionally, the employer check) run on the phase-1 postings as now;
+3. `calib_refine.py` replaces the draw step: survivors = postings with ≥ 1 task sentence (draw.py's rule), base weight = phase-1 target
+   weight / phase-1 inclusion probability, employer swaps applied (cap + headcount rescale when the checked name matches a Revelio parent),
+   re-raked to phase 1's targets, systematic PPS of N. Same outputs as draw.py (`sentences.jsonl`, `cand.json`) plus `REFINE.md`
+   (survival by category = who the checks removed; gaps before and after).
+
+```bash
+# where phase A ran (env as draw.py): replaces  python draw.py <run dir> 4000
+OCC_PHASEA=<occ>/phaseA/ OCC_TAG=<tag> OCC_YEARS=2021,2026 python calib_refine.py <run dir> 4000 --pull <occ>/pull [--employer-check <run>/employer_check.parquet]
+```
+
+Without `--employer-check` the employer check can still run after the draw as it does now (it then only relabels, for firm joins). To
+let it shape the draw, run it on the phase-1 postings first (a `cand.json` listing all of them) and pass its parquet. A category that loses
+too many postings to the checks cannot be restored (fewer survivors than its target needs): it is freed and named in `REFINE.md`; a larger
+phase 1 fixes it.
+
+Simulated test (Software Developers phase 1, a filter keeping staffing at 40%, Texas at 50%, no-profile employers at 30%, sector 51 at 90%,
+the rest at 75%): survivors were 4.5–5.0 pp off on sector and 3.0–3.9 pp on state; the refined 4,000 were 0.1 / 1.3 pp (sector; 2026's
+gap is staffing, too few survivors) and 0.5 pp (state).

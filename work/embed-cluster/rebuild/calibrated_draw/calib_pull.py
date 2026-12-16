@@ -2,6 +2,7 @@
 Redivis, free). Two subcommands, run in this order around calib_draw.py:
 
   frame  <out> <O*NET code> [--years 2021,2026]
+         (each text carries salary_posted: some copy has an employer-posted salary, salary_predicted false/0 and salary 20k-500k)
          Every posting of the occupation in the window, METADATA ONLY: Revelio postings table, the O*NET code, United States, description
          > 200 characters, window Jan 1 - May 8 of each year (as occ_pull.py), one row per distinct text (id = sha1 of the text), joined to
          individual_company_ref for the company's NAICS (posting company, else its ultimate parent). Writes <out>/frame_<year>.parquet.
@@ -24,7 +25,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import shutil
 import sys
 import time
 
@@ -36,7 +39,9 @@ CREF = "stanfordgsblibrary.revelio_labs_workforce_data:44c2:v7_0.individual_comp
 ENV = "/Users/jenniferwang/PhD/tasknet/onet/.env"
 SR_DIR = "/Users/jenniferwang/PhD/tasknet/tasknet-system/work/embed-cluster/recover"   # seniority_rule.py, as occ_pull.py
 BATCH = 2000
-FRAME_MAX = 400_000   # raw postings in a window above which the frame is a uniform random subsample of distinct texts (memory on the Mac)
+SAL_MIN, SAL_MAX = 20_000, 500_000   # employer-posted salary = salary_predicted false/0 and salary in this range (as salpull/salaried_pull.py)
+POSTED_SALARY = (f"(CAST(salary_predicted AS STRING) IN ('false', '0', '0.0') AND SAFE_CAST(salary AS FLOAT64) BETWEEN {SAL_MIN} AND {SAL_MAX})")
+FRAME_MAX = 1_500_000   # raw postings in a window above which the frame is a uniform random subsample of distinct texts (Mac memory; sdev 2026 = 562k raw, 318k texts, is fine)
 
 
 def redivis_client():
@@ -53,16 +58,21 @@ def window(soc: str, y: int, alias: str = "") -> str:
 
 
 def sql_frame(soc: str, y: int, keep: float = 1.0) -> str:
+    """Deterministic: every per-text field comes from the text's copy with the lowest job_id (ANY_VALUE picks an arbitrary copy, so two pulls
+    could label a text differently and the draw would not reproduce); one NAICS per company = MIN over its reference rows."""
     return f"""WITH g AS (
-  SELECT TO_HEX(SHA1(description)) id, ANY_VALUE(onet_code) onet_code, MIN(post_date) post_date, MIN(job_id) job_id, ANY_VALUE(title_raw) title_raw,
-    ANY_VALUE(state) state, ANY_VALUE(metro_area) metro, MIN(rcid) rcid, ANY_VALUE(company) company, ANY_VALUE(ultimate_parent_company_name) parent,
-    ANY_VALUE(ultimate_parent_rcid) parent_rcid, ANY_VALUE(rics_k50) industry, ANY_VALUE(remote_type) remote,
-    ANY_VALUE(source_staffingfirms) staffing, ANY_VALUE(seniority) seniority, COUNT(*) n_dupes
+  SELECT TO_HEX(SHA1(description)) id, MIN(post_date) post_date, MIN(job_id) job_id, COUNT(*) n_dupes,
+    COALESCE(LOGICAL_OR({POSTED_SALARY}), FALSE) salary_posted,
+    ARRAY_AGG(STRUCT(onet_code, title_raw, state, metro_area, rcid, company, ultimate_parent_company_name, ultimate_parent_rcid, rics_k50,
+                     remote_type, source_staffingfirms, seniority) ORDER BY job_id LIMIT 1)[OFFSET(0)] r
   FROM `{FULL}` WHERE {window(soc, y)} GROUP BY id),
-c AS (SELECT rcid, ANY_VALUE(naics_code) naics FROM `{CREF}` WHERE naics_code IS NOT NULL AND naics_code != '' GROUP BY rcid)
-SELECT g.*, COALESCE(g.parent, g.company, CAST(g.rcid AS STRING)) employer, TO_HEX(SHA1(CONCAT('us{y}cal', g.id))) h,
+c AS (SELECT rcid, MIN(naics_code) naics FROM `{CREF}` WHERE naics_code IS NOT NULL AND naics_code != '' GROUP BY rcid)
+SELECT g.id, g.r.onet_code onet_code, g.post_date, g.job_id, g.r.title_raw title_raw, g.r.state state, g.r.metro_area metro, g.r.rcid rcid,
+  g.r.company company, g.r.ultimate_parent_company_name parent, g.r.ultimate_parent_rcid parent_rcid, g.r.rics_k50 industry, g.r.remote_type remote,
+  g.r.source_staffingfirms staffing, g.r.seniority seniority, g.n_dupes, g.salary_posted,
+  COALESCE(g.r.ultimate_parent_company_name, g.r.company, CAST(g.r.rcid AS STRING)) employer, TO_HEX(SHA1(CONCAT('us{y}cal', g.id))) h,
   COALESCE(c1.naics, c2.naics) naics, IF(c1.naics IS NOT NULL, 'company', IF(c2.naics IS NOT NULL, 'parent', NULL)) naics_from
-FROM g LEFT JOIN c c1 ON c1.rcid = g.rcid LEFT JOIN c c2 ON c2.rcid = g.parent_rcid""" + (
+FROM g LEFT JOIN c c1 ON c1.rcid = g.r.rcid LEFT JOIN c c2 ON c2.rcid = g.r.ultimate_parent_rcid""" + (
         f"\nWHERE MOD(ABS(FARM_FINGERPRINT(g.id)), 1000000) < {int(keep * 1_000_000)}" if keep < 1 else "")
 
 
@@ -80,7 +90,7 @@ def do_frame(a):
             f[c] = f[c].map(lambda v: None if pd.isna(v) else str(int(v)) if isinstance(v, float) else str(v))
         f.to_parquet(o, index=False)
         print(f"{a.soc} {y}: {raw:,} raw postings, kept {keep:.0%} of distinct texts: {len(f):,} texts, {f.employer.nunique():,} employers, naics missing {f.naics.isna().mean():.2%} "
-              f"(from parent {(f.naics_from == 'parent').mean():.2%}) in {time.time() - t0:.0f}s", flush=True)
+              f"(from parent {(f.naics_from == 'parent').mean():.2%}), employer-posted salary {f.salary_posted.astype(bool).mean():.1%} in {time.time() - t0:.0f}s", flush=True)
 
 
 def do_headcount(a):
@@ -90,7 +100,7 @@ def do_headcount(a):
         if os.path.exists(o) and os.path.exists(oc) and not a.force: print(f"{y}: headcount exists"); continue
         act = (f"onet_code='{a.soc}' AND country='United States' AND startdate <= '{y}-01-01' AND (enddate IS NULL OR enddate > '{y}-01-01')")
         t0 = time.time()
-        E = R.query(f"""SELECT CAST(COALESCE(ultimate_parent_rcid, rcid) AS STRING) parent_rcid, ANY_VALUE(ultimate_parent_company_name) parent_name,
+        E = R.query(f"""SELECT CAST(COALESCE(ultimate_parent_rcid, rcid) AS STRING) parent_rcid, MIN(ultimate_parent_company_name) parent_name,
               COUNT(*) n, SUM(weight) w, COUNT(DISTINCT user_id) users FROM `{POS}` WHERE {act} GROUP BY parent_rcid""").to_pandas_dataframe(progress=False)
         C = R.query(f"""SELECT state, seniority, SUBSTR(naics_code, 1, 2) naics2, COUNT(*) n, SUM(weight) w FROM `{POS}` WHERE {act}
               GROUP BY state, seniority, naics2""").to_pandas_dataframe(progress=False)
@@ -117,13 +127,13 @@ def do_bodies(a):
             todo = d[~d.id.isin(reuse.id)]; ids = todo.job_id.dropna().astype(str).tolist()
             if len(reuse): print(f"  {y}: reusing {len(reuse):,} fetched texts, fetching {len(ids):,}", flush=True)
             for k in range(0, len(ids), BATCH):
-                q = f"""SELECT CAST(job_id AS STRING) job_id, ANY_VALUE(description) body, ANY_VALUE(mapped_role) mapped_role, ANY_VALUE(salary) salary,
-                  ANY_VALUE(salary_min) salary_min, ANY_VALUE(salary_max) salary_max, ANY_VALUE(salary_predicted) salary_predicted
+                q = f"""SELECT CAST(job_id AS STRING) job_id, MIN(description) body, MIN(mapped_role) mapped_role, MIN(salary) salary,
+                  MIN(salary_min) salary_min, MIN(salary_max) salary_max, MIN(salary_predicted) salary_predicted
                   FROM `{FULL}` WHERE {window(soc, y)} AND CAST(job_id AS STRING) IN ({",".join(f"'{i}'" for i in ids[k:k + BATCH])}) GROUP BY job_id"""
                 got.append(R.query(q).to_pandas_dataframe(progress=False)); print(f"  {y}: {min(k + BATCH, len(ids))}/{len(ids)}", flush=True)
             new = (pd.concat(got).merge(todo[["id", "job_id"]].astype({"job_id": str}), on="job_id", how="right") if got
                    else pd.DataFrame(columns=list(reuse.columns)))
-            X = pd.concat([reuse, new], ignore_index=True)
+            X = pd.concat([x for x in (reuse, new) if len(x)], ignore_index=True)
             ok = X.body.map(lambda b: isinstance(b, str)) & (X.body.map(lambda b: hashlib.sha1(b.encode()).hexdigest() if isinstance(b, str) else "") == X.id)
             if ok.mean() < 0.99: sys.exit(f"STOP: {y}: only {ok.mean():.1%} of drawn texts came back with a matching sha1")
             X = X[ok]; B = X.set_index("id").body
@@ -138,7 +148,14 @@ def do_bodies(a):
         d["rule_level"] = [l[0] for l in L]; d["rule_years"] = [l[1] for l in L]
         sal.append(d[["id", "job_id", "year", "salary", "salary_min", "salary_max", "salary_predicted"]])
         cov.append(d[["id", "title_raw", "job_id", "state", "rcid", "company", "parent", "employer", "pool_rank", "n_dupes", "year", "industry",
-                      "metro", "remote", "staffing", "seniority", "mapped_role", "rule_level", "rule_years", "naics", "sector", "tier", "w", "pi"]])
+                      "metro", "remote", "staffing", "seniority", "mapped_role", "rule_level", "rule_years", "naics", "sector", "tier", "w", "pi"]
+                     + [c for c in ("emp_h", "emp_size", "salary_posted") if c in d.columns]])
+        # phase-2 inputs (calib_refine.py runs from this folder alone): the targets actually raked to and the draw settings, + the headcount table
+        B = json.load(open(f"{src}/balance_{sfx}{y}.json")); rk = B["rake"]
+        json.dump({"year": y, "name": a.name, "targets": rk["effective_targets"], "n": rk.get("n"), "cap": rk.get("cap"), "base": rk.get("base"),
+                   "sector_target": rk.get("sector_target"), "salaried": B.get("salaried"), "state_targets_from": "OEWS", "rules": rk.get("rules", [])},
+                  open(f"{dst}/calib_{y}.json", "w"), indent=1)
+        if os.path.exists(f"{src}/headcount_{y}.parquet"): shutil.copy(f"{src}/headcount_{y}.parquet", f"{dst}/headcount_{y}.parquet")
     if os.path.exists(f"{dst}/covariates.parquet") and not a.force: print("covariates exist"); return
     pd.concat(cov).to_parquet(f"{dst}/covariates.parquet", index=False); pd.concat(sal).to_parquet(f"{dst}/salaries.parquet", index=False)
     print(f"covariates {sum(len(c) for c in cov):,} rows written")

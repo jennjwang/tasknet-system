@@ -76,3 +76,11 @@ def test_cap_rows_iterates_to_pi_le_1():
     w = np.array([100.0, 50, 1, 1, 1, 1, 1, 1]); n = 4
     pi = 4 * C.cap_rows(w, n) / C.cap_rows(w, n).sum()
     assert np.isclose(pi.sum(), 4) and pi.max() <= 1 + 1e-12 and np.allclose(pi[:2], 1) and np.allclose(pi[2:], 2 / 6)
+
+
+def test_refine_cells_mark_untargeted_categories_free():
+    import calib_refine as Rf
+    d = pd.DataFrame({"state": ["Ohio", "Puerto Rico"], "sector": ["51", "11"], "emp_size": ["1-9", "0 no profiles"], "seniority": [2.0, None]})
+    T = {"state_c": {"Ohio": 1.0}, "sector": {"51": 1.0}, "emp_size": {"1-9": 1.0}}
+    c = Rf.cells(d, T)
+    assert list(c.state_c) == ["Ohio", "other_free"] and list(c.sector) == ["51", "11_free"] and list(c.emp_size) == ["1-9", "0 no profiles_free"]

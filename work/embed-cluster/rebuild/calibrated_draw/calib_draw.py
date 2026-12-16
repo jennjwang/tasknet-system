@@ -382,16 +382,23 @@ def main():
     ap.add_argument("--name", default="", help="output name: draw_<name>_<year>.parquet, balance_<name>_<year>.json, BALANCE_<name>.md")
     ap.add_argument("--preset", choices=["hc_full"], help="hc_full (owner's choice 2026-12-15): --base headcount --cap 0.02 --sector-target profiles "
                     "--size-target --name hc_full, falling back per year to postings base + OEWS sector when profile coverage < MIN_PROFILE_COVER")
+    ap.add_argument("--salaried", action="store_true", help="frame = only postings with an employer-posted salary (frame column salary_posted); "
+                    "outputs get the suffix _sal")
     a = ap.parse_args(); out = a.out.rstrip("/")
     if a.preset == "hc_full":
         a.base, a.sector_target, a.size_target = "headcount", "profiles", True
         a.cap = 0.02 if a.cap == 0.01 else a.cap; a.name = a.name or "hc_full"
+    if a.salaried: a.name = (a.name + "_sal") if a.name else "sal"
     sfx = f"{a.name}_" if a.name else ""
-    md = [f"# Calibrated draw — balance report{' (' + a.name + ')' if a.name else ''}\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, "
+    md = [f"# Calibrated draw — balance report{' (' + a.name + ')' if a.name else ''}\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, salaried only = {a.salaried}, "
           f"base = {a.base}, sector target = {a.sector_target}, size targeted = {a.size_target}, seniority targeted = {a.seniority}, seed {a.seed}\n"]
     for y in [int(v) for v in a.years.split(",")]:
         if os.path.exists(f"{out}/draw_{sfx}{y}.parquet") and not a.force: print(f"{y}: draw exists (use --force)"); continue
-        frame = plain(pd.read_parquet(f"{out}/frame_{y}.parquet"))
+        frame = plain(pd.read_parquet(f"{out}/frame_{y}.parquet")); all_n = len(frame); sal_share = None
+        if "salary_posted" in frame: sal_share = float(frame.salary_posted.map(lambda v: v is True).mean())
+        if a.salaried:
+            if sal_share is None: sys.exit(f"STOP: frame_{y} has no salary_posted column: rerun calib_pull.py frame --force")
+            frame = frame[frame.salary_posted.map(lambda v: v is True)].reset_index(drop=True)
         soc = str(frame.onet_code.dropna().iloc[0])[:7]
         T = oews_targets(soc, y, a.oews, a.large_metro); n0 = len(frame)
         f = frame if a.no_near_dedupe else near_dedupe(frame)
@@ -459,7 +466,7 @@ def main():
         if sector_target == "profiles": shown["sector_oews"] = T["sector"]; eff["sector_oews"] = T["sector"]
         for k in ("sector_profiles",):
             if k in shown: f[k] = f["sector"]; d[k] = d["sector"]; old[k] = old["sector"]
-        report = {"year": y, "soc": soc, "name": a.name, "base": base, "targeted": list(margins), "headcount_coverage": cover,
+        report = {"year": y, "soc": soc, "name": a.name, "base": base, "salaried": a.salaried, "frame_all_texts": all_n, "salaried_share": sal_share, "targeted": list(margins), "headcount_coverage": cover,
                   "oews": {k: v for k, v in T.items() if k != "msa_index"}, "frame_texts": n0, "after_near_dedupe": len(f),
                   "rake": diag, "balance": balance(shown, eff, f, d, old, w),
                   "described": {"frame": described(f), "draw": described(d), "one_per_employer": described(old)}}
@@ -469,7 +476,9 @@ def main():
               f"max margin dev {diag['max_margin_dev']:.2e}, deff {diag['kish_deff']:.2f}, converged {diag['converged']}")
     for fn in sorted(f for f in glob.glob(f"{out}/balance_{sfx}*.json") if re.fullmatch(rf"balance_{re.escape(sfx)}\d{{4}}\.json", os.path.basename(f))):
         R = json.load(open(fn)); T = R["oews"]; diag = R["rake"]; D = R["described"]
-        md.append(f"\n## {R['year']} (OEWS {T['release']}, SOC {R['soc']})\n\nframe {R['frame_texts']:,} texts → {R['after_near_dedupe']:,} after near-dedupe; "
+        sal = (f"**salaried postings only**: {R['frame_texts']:,} of {R['frame_all_texts']:,} distinct texts ({100 * R['salaried_share']:.1f}%) have an "
+               f"employer-posted salary; " if R.get("salaried") else "")
+        md.append(f"\n## {R['year']} (OEWS {T['release']}, SOC {R['soc']})\n\n{sal}frame {R['frame_texts']:,} texts → {R['after_near_dedupe']:,} after near-dedupe; "
                   f"drawn {D['draw']['n']:,} from {D['draw']['employers']:,} employers; raking {diag['iterations']} iterations, converged {diag['converged']}, "
                   f"max margin deviation {diag['max_margin_dev']:.1e}, Kish deff {diag['kish_deff']:.2f}, largest employer expected "
                   f"{diag['max_employer_expected']:.0f} (cap {diag['employer_cap']:.0f})\n\n")
