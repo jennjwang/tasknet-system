@@ -104,15 +104,32 @@ after the draw (relabelling only). A category the checks drain below its target 
 Simulated test (a filter biased against staffing, Texas, no-profile employers): survivors 4.5–5pp off on sector and 3–3.9pp on state → the
 refined 4,000 were 0.1pp (sector) and 0.5pp (state).
 
-## AI task list (`ai_list/`)
+## Topic-scoped task lists (`scoped_list/`)
 
-A separate AI task list is built from AI-mentioning postings (owner decision 2026-12-16). `calib_pull.py aiflag` flags every distinct text
-whose description has an AI/ML term (keyword screen run on Redivis; Software Developers: 9.9% of 2021 texts, 32.4% of 2026);
-`calib_draw.py --ai` draws from the flagged postings with the same calibration. On skampere3, `ai_list/ai_prep.sh <pilot> <tag> <soc>
-"<title>" <pull> [N=2000]` runs phase A, `calib_refine.py` to N per year and the statement step, then `ai_list/ai_filter.py` keeps only
-AI-worded task statements (rule, no model; 49 of 50 correct on a read of the 8k build). The list build then follows the scaled pipeline
-(`map_api.py` → `run_gpu_prep.sh` → `run_scaled_tasknet.sh`, `TN_PLACE_KEEP_MIN=10`). The screen is for sampling only: prevalence of AI
-tasks is estimated by assigning AI-mentioning postings and scaling by their share of all postings.
+A scoped list is a task list about one topic, built from postings that mention the topic. AI is the first scope; nothing
+in the code is specific to AI or to one occupation.
+
+1. **Flag and draw.** `calib_pull.py aiflag <out> <soc>` flags posting texts that mention an AI or ML term.
+   `calib_draw.py --ai` draws from the flagged postings with the same calibration (files get the suffix `_ai`).
+2. **Scope file.** `scoped_list/scopes/<name>.json` holds one statement rule (`statement_pattern`) and the wording
+   requirement used when a statement is rewritten. Adding a topic means adding a file.
+3. **Prepare (skampere3).** `scoped_prep.sh <pilot> <tag> <soc> "<title>" <pull> [N=2000] [scope=ai]` runs phase A,
+   `calib_refine.py` to N per year and the statement step, then `scope_filter.py` keeps the in-scope statements.
+4. **Build (skampere3).** `scoped_build.sh <pilot> "<occupation>" [limit=0.10]` runs the map step, reduction and Qwen
+   grouping, then applies the depth rule.
+5. **Cluster and write (Mac).** `qwen_groups_to_pool.py` on the picked grouping, then
+   `run_scaled_tasknet.sh <pilot> cluster fold`.
+6. **Check.** `scope_check.py <scope> <final statements> --task-list <tree> --rewrite` runs the same rule on every
+   written task statement. A failing statement is rewritten and kept only if the rewrite passes.
+7. **Report.** `list_report.py [--scope <name>] <pilot folder>...` prints tasks, postings by year, the largest task's
+   share, tasks near the floor and out-of-scope statements, for any list.
+
+**Depth rule (declared 2026-12-16).** The grouping is read from the deepest reduction round whose largest grouping holds
+at most 10% of task mentions. Eight general builds sit at 2.9-7.4% at round 4, so the rule changes nothing for them. A
+one-topic list lumps at round 4 (Software Developers AI list: 18.8%) and is read from an earlier round.
+
+A list built with no scope skips steps 2 and 6 and is unaffected. `ai_filter.py` is a shim for `scope_filter.py ai`.
+Tests: `python -m pytest -q scoped_list/test_scope.py` (11).
 
 ## Configuration
 
