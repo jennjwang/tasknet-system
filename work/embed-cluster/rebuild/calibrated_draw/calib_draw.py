@@ -383,6 +383,8 @@ def main():
     ap.add_argument("--reps", type=int, default=1, help="R > 1: also draw R independent samples of the same design (rep 0 = the main draw; "
                     "reps 1.. re-hash the stratification order) -> reps_<name>_<y>.parquet (rep, id, pool_rank) + reps_pool_<name>_<y>.parquet "
                     "(frame rows drawn in any rep, with cells, w, pi)")
+    ap.add_argument("--ai", action="store_true", help="frame = only postings whose text has an AI/ML term (aiflag_<y>.parquet from calib_pull.py aiflag); "
+                    "outputs get the suffix _ai. For building the AI task list, not for prevalence")
     ap.add_argument("--salaried", action="store_true", help="frame = only postings with an employer-posted salary (frame column salary_posted); "
                     "outputs get the suffix _sal")
     a = ap.parse_args(); out = a.out.rstrip("/")
@@ -391,6 +393,7 @@ def main():
         a.cap = 0.02 if a.cap is None else a.cap; a.name = a.name or "hc_full"
     if a.cap is None: a.cap = 0.01
     if a.salaried: a.name = (a.name + "_sal") if a.name else "sal"
+    if a.ai: a.name = (a.name + "_ai") if a.name else "ai"
     sfx = f"{a.name}_" if a.name else ""
     md = [f"# Calibrated draw — balance report{' (' + a.name + ')' if a.name else ''}\n\nn = {a.n} per year, employer cap {a.cap:.1%} of n, salaried only = {a.salaried}, "
           f"base = {a.base}, sector target = {a.sector_target}, size targeted = {a.size_target}, seniority targeted = {a.seniority}, seed {a.seed}\n"]
@@ -401,6 +404,9 @@ def main():
         if a.salaried:
             if sal_share is None: sys.exit(f"STOP: frame_{y} has no salary_posted column: rerun calib_pull.py frame --force")
             frame = frame[frame.salary_posted.map(lambda v: v is True)].reset_index(drop=True)
+        if a.ai:
+            flagged = set(pd.read_parquet(f"{out}/aiflag_{y}.parquet").id); frame = frame[frame.id.isin(flagged)].reset_index(drop=True)
+            print(f"{y}: AI-flagged frame {len(frame):,} of {all_n:,} texts ({100 * len(frame) / all_n:.1f}%)", flush=True)
         soc = str(frame.onet_code.dropna().iloc[0])[:7]
         T = oews_targets(soc, y, a.oews, a.large_metro); n0 = len(frame)
         f = frame if a.no_near_dedupe else near_dedupe(frame)

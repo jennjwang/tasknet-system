@@ -37,6 +37,10 @@ SR_DIR = os.environ.get("CALIB_SENIORITY_RULE_DIR", "/Users/jenniferwang/PhD/tas
 BATCH = 2000
 SAL_MIN, SAL_MAX = 20_000, 500_000   # employer-posted salary = salary_predicted false/0 and salary in this range (as salpull/salaried_pull.py)
 POSTED_SALARY = (f"(CAST(salary_predicted AS STRING) IN ('false', '0', '0.0') AND SAFE_CAST(salary AS FLOAT64) BETWEEN {SAL_MIN} AND {SAL_MAX})")
+# AI screen for sampling only (which postings to draw for the AI task list); the statement-level rule decides what counts as an AI task.
+AI_GEN = (r"(?i)generative ai|gen ?ai\b|\bllms?\b|large language model|chatgpt|\bgpt[- ]?\d|copilot|prompt engineering|openai|anthropic|\bclaude\b|langchain"
+          r"|\brag\b|retrieval[- ]augmented|agentic|ai agents?|ai[- ]assisted|ai[- ]powered|ai tools|ai coding")
+AI_ANY = AI_GEN + r"|machine learning|artificial intelligence|\bai\b|\bml\b|deep learning|\bnlp\b|neural network"
 FRAME_MAX = 1_500_000   # raw postings in a window above which the frame is a uniform random subsample of distinct texts (Mac memory; sdev 2026 = 562k raw, 318k texts, is fine)
 
 
@@ -89,6 +93,19 @@ def do_frame(a):
               f"(from parent {(f.naics_from == 'parent').mean():.2%}), employer-posted salary {f.salary_posted.astype(bool).mean():.1%} in {time.time() - t0:.0f}s", flush=True)
 
 
+def do_aiflag(a):
+    """<out>/aiflag_<y>.parquet: id, ai_gen, ai_any for every distinct text of the frame (some copy's description matches the keyword screen)."""
+    R = redivis_client()
+    for y in a.years:
+        o = f"{a.out}/aiflag_{y}.parquet"
+        if os.path.exists(o) and not a.force: print(f"{y}: aiflag exists"); continue
+        q = f"""SELECT TO_HEX(SHA1(description)) id, LOGICAL_OR(REGEXP_CONTAINS(description, r'''{AI_GEN}''')) ai_gen,
+          LOGICAL_OR(REGEXP_CONTAINS(description, r'''{AI_ANY}''')) ai_any FROM `{FULL}` WHERE {window(a.soc, y)} GROUP BY id"""
+        d = R.query(q).to_pandas_dataframe(progress=False); d = d[d.ai_any.astype(bool)]
+        d.assign(ai_gen=d.ai_gen.astype(bool), ai_any=True).to_parquet(o, index=False)
+        print(f"{a.soc} {y}: {len(d):,} texts with an AI/ML term, {int(d.ai_gen.astype(bool).sum()):,} with a generative-AI term", flush=True)
+
+
 def do_headcount(a):
     R = redivis_client()
     for y in a.years:
@@ -106,20 +123,26 @@ def do_headcount(a):
 
 def do_bodies(a):
     """--name <n>: reads draw_<n>_<year>.parquet and writes the occ_pull files into <out>/<n>/ (frames stay in <out>)."""
-    R = redivis_client(); src = a.out; dst = a.out + (f"/{a.name}" if a.name else ""); os.makedirs(dst, exist_ok=True); sfx = f"{a.name}_" if a.name else ""
+    R = redivis_client(); src = a.out; dst = a.out + (f"/{a.name}" if a.name else "") + ("_reps" if a.reps else ""); os.makedirs(dst, exist_ok=True)
+    sfx = f"{a.name}_" if a.name else ""; prior = [src + (f"/{a.name}" if a.name else "")] if a.reps else []   # --reps: reuse the main draw's texts too
     sys.path.insert(0, SR_DIR); import seniority_rule as SR
     cov, sal = [], []
     for y in a.years:
         e, m = f"{dst}/{y}_emp.parquet", f"{dst}/{y}_meta.parquet"
-        d = pd.read_parquet(f"{src}/draw_{sfx}{y}.parquet")
+        if a.reps:   # the union of calib_draw.py --reps samples: every posting drawn in any sample (w, pi are the same in every sample)
+            d = pd.read_parquet(f"{src}/reps_pool_{sfx}{y}.parquet")
+            d["pool_rank"] = d.id.map(lambda i: hashlib.sha1(f"poolrank:{y}:{i}".encode()).hexdigest()).rank(method="first").astype(int) - 1
+        else:
+            d = pd.read_parquet(f"{src}/draw_{sfx}{y}.parquet")
         if os.path.exists(e) and os.path.exists(m) and not a.force:
             print(f"{y}: bodies exist"); B = pd.read_parquet(e).set_index("id").body; X = pd.read_parquet(f"{dst}/{y}_x.parquet")
         else:
             soc = str(d.onet_code.dropna().iloc[0]); got = []
             reuse = pd.DataFrame(columns=["id", "job_id", "body"])
-            if os.path.exists(e) and os.path.exists(f"{dst}/{y}_x.parquet"):   # a redraw: keep texts already fetched (and verified) for postings still drawn
-                reuse = pd.read_parquet(f"{dst}/{y}_x.parquet").merge(pd.read_parquet(e, columns=["id", "body"]), on="id")
-                reuse = reuse[reuse.id.isin(d.id)].astype({"job_id": str})
+            for rd in [dst] + prior:   # a redraw (or the reps union): keep texts already fetched (and verified) for postings still drawn
+                if os.path.exists(f"{rd}/{y}_emp.parquet") and os.path.exists(f"{rd}/{y}_x.parquet"):
+                    r_ = pd.read_parquet(f"{rd}/{y}_x.parquet").merge(pd.read_parquet(f"{rd}/{y}_emp.parquet", columns=["id", "body"]), on="id")
+                    reuse = pd.concat([x for x in (reuse, r_[r_.id.isin(d.id) & ~r_.id.isin(reuse.id)].astype({"job_id": str})) if len(x)], ignore_index=True)
             todo = d[~d.id.isin(reuse.id)]; ids = todo.job_id.dropna().astype(str).tolist()
             if len(reuse): print(f"  {y}: reusing {len(reuse):,} fetched texts, fetching {len(ids):,}", flush=True)
             for k in range(0, len(ids), BATCH):
@@ -161,10 +184,12 @@ def main():
     ap = argparse.ArgumentParser(); sp = ap.add_subparsers(dest="cmd", required=True)
     f = sp.add_parser("frame"); f.add_argument("out"); f.add_argument("soc")
     h = sp.add_parser("headcount"); h.add_argument("out"); h.add_argument("soc")
+    g = sp.add_parser("aiflag"); g.add_argument("out"); g.add_argument("soc")
     b = sp.add_parser("bodies"); b.add_argument("out"); b.add_argument("--name", default="hc_full", help="draw name from calib_draw.py (default hc_full)")
-    for p in (f, h, b): p.add_argument("--years", default="2021,2026"); p.add_argument("--force", action="store_true")
+    b.add_argument("--reps", action="store_true", help="fetch the union of calib_draw.py --reps samples into <out>/<name>_reps/ (one copy of each text)")
+    for p in (f, h, g, b): p.add_argument("--years", default="2021,2026"); p.add_argument("--force", action="store_true")
     a = ap.parse_args(); a.out = a.out.rstrip("/"); a.years = [int(v) for v in a.years.split(",")]; os.makedirs(a.out, exist_ok=True)
-    {"frame": do_frame, "headcount": do_headcount, "bodies": do_bodies}[a.cmd](a)
+    {"frame": do_frame, "headcount": do_headcount, "aiflag": do_aiflag, "bodies": do_bodies}[a.cmd](a)
 
 
 if __name__ == "__main__":
