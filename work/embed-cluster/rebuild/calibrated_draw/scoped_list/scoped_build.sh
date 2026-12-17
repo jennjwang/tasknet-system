@@ -12,7 +12,11 @@
 # grouping holds 33-36% at every round) and the deepest round is kept, as in the standard pipeline.
 # The choice is written to <tp>/<pilot>/run/pool_xg/depth_rule.json; qwen_groups_pick/ is a copy of the chosen grouping.
 set -uo pipefail
-S3=/lfs/skampere3/0/jwang400; TP=$S3/tn_reduction/tp; PILOT=$1; OCC=$2; LIMIT=${3:-0.10}; P=$S3/$PILOT; X=$TP/$PILOT/run/pool_xg
+S3=/lfs/skampere3/0/jwang400; TP=$S3/tn_reduction/tp; PILOT=$1; OCC=$2; LIMIT=${3:-0.10}; FLOOR=${FLOOR:-10}
+# FLOOR (environment, default 10): a grouping with fewer postings is dropped. FLOOR=1 keeps every grouping (owner,
+# 2026-12-16: "we can drop the floor"); its outputs get the suffix _f1 so the floor-10 outputs are kept.
+SFX=; [ "$FLOOR" = 10 ] || SFX=_f$FLOOR
+S3=/lfs/skampere3/0/jwang400; P=$S3/$PILOT; X=$TP/$PILOT/run/pool_xg
 log(){ echo "[$(date '+%F %T')] $PILOT: $*"; }
 cd $P || exit 1
 if [ ! -s map_api/maps.json ]; then
@@ -45,36 +49,36 @@ while [ $DEEP -lt 4 ]; do
   reduce_round $n && [ -s $X/pool$n.json ] || { log "reduction round $n failed: grouping from rounds $DEEP..1"; break; }
   DEEP=$n
 done
-share(){ python3 -c "import json; print(json.load(open('$X/qwen_groups_r$1/task_list.json'))['summary']['largest_share_of_mentions'])"; }
+share(){ python3 -c "import json; print(json.load(open('$X/qwen_groups_r$1$SFX/task_list.json'))['summary']['largest_share_of_mentions'])"; }
 group_round(){   # the Qwen grouping of run_gpu_prep.sh, read from reduction round $1; own output folder and score tag
   ( cd "$TP"; . ./env.sh
     export HF_HOME=$S3/.cache/huggingface HF_HUB_OFFLINE=1 TN_PILOT_DIR=$PILOT TN_OCCUPATION="$OCC" TN_XENC_PAIRCACHE=$PILOT/xenc_test/paircache.npz
     XENC_SCORER=score_pairs_qwen.py XENC_MODEL=$S3/task_embed/runs/v21-3way/adapter TN_XENC_NGPU=8 MINFREE=28000 TN_POOL_DIR=pool_xg \
-      TN_XT_LEVEL=1 TN_XENC_K=$(kcap $(nrows $1)) TN_XT_FLOOR=10 TN_XT_ROUND=$1 TN_XT_TAG=_qwen_r$1 TN_XT_OUT=qwen_groups_r$1 \
-      $PY -u xenc_tasks.py group > "$PILOT/qwen_groups_r$1.log" 2>&1 )
+      TN_XT_LEVEL=1 TN_XENC_K=$(kcap $(nrows $1)) TN_XT_FLOOR=$FLOOR TN_XT_ROUND=$1 TN_XT_TAG=_qwen_r$1 TN_XT_OUT=qwen_groups_r$1$SFX \
+      $PY -u xenc_tasks.py group > "$PILOT/qwen_groups_r$1$SFX.log" 2>&1 )
 }
 PICK=$DEEP
 for r in $(seq $DEEP -1 1); do
-  [ -s $X/qwen_groups_r$r/task_list.json ] || { log "grouping at round $r"; group_round $r || { log "grouping at round $r failed"; exit 1; }; }
+  [ -s $X/qwen_groups_r$r$SFX/task_list.json ] || { log "grouping at round $r"; group_round $r || { log "grouping at round $r failed"; exit 1; }; }
   s=$(share $r); log "round $r: largest grouping holds $s of mentions"
   PICK=$r
   python3 -c "import sys; sys.exit(0 if $s <= $LIMIT else 1)" && break
 done
-python3 - "$X" "$PICK" "$LIMIT" "$DEEP" <<'PY'
+python3 - "$X" "$PICK" "$LIMIT" "$DEEP" "$SFX" "$FLOOR" <<'PY'
 import json, os, shutil, sys
-X, pick, limit, deep = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+X, pick, limit, deep, sfx, floor = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
 seen = {}
 for r in (4, 3, 2, 1):
-    f = f"{X}/qwen_groups_r{r}/task_list.json"
+    f = f"{X}/qwen_groups_r{r}{sfx}/task_list.json"
     if os.path.exists(f):
         s = json.load(open(f))["summary"]
         seen[r] = {k: s[k] for k in ("rows", "tasks", "share_of_mentions_in_tasks", "largest", "largest_share_of_mentions")}
 met = seen[pick]["largest_share_of_mentions"] <= limit
 if not met:   # no round met the limit: depth is not the cause, keep the deepest round (the standard pipeline's choice)
     pick = deep
-shutil.rmtree(f"{X}/qwen_groups_pick", ignore_errors=True)
-shutil.copytree(f"{X}/qwen_groups_r{pick}", f"{X}/qwen_groups_pick")
-json.dump({"limit": limit, "picked_round": pick, "deepest_round_available": deep, "limit_met": met, "rule_changed_the_round": pick != deep, "rounds": seen}, open(f"{X}/depth_rule.json", "w"), indent=1)
+shutil.rmtree(f"{X}/qwen_groups_pick{sfx}", ignore_errors=True)
+shutil.copytree(f"{X}/qwen_groups_r{pick}{sfx}", f"{X}/qwen_groups_pick{sfx}")
+json.dump({"floor": floor, "limit": limit, "picked_round": pick, "deepest_round_available": deep, "limit_met": met, "rule_changed_the_round": pick != deep, "rounds": seen}, open(f"{X}/depth_rule{sfx}.json", "w"), indent=1)
 print(json.dumps({"picked_round": pick, "rounds": seen}))
 PY
-log "LIST PREP DONE: $X/qwen_groups_pick/task_list.json"
+log "LIST PREP DONE: $X/qwen_groups_pick$SFX/task_list.json"
