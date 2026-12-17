@@ -117,8 +117,8 @@ in the code is specific to AI or to one occupation.
    `calib_refine.py` to N per year and the statement step, then `scope_filter.py` keeps the in-scope statements.
 4. **Build (skampere3).** `scoped_build.sh <pilot> "<occupation>" [limit=0.10]` runs the map step, reduction and Qwen
    grouping, then applies the depth rule.
-5. **Cluster and write (Mac).** `qwen_groups_to_pool.py` on the picked grouping, then
-   `run_scaled_tasknet.sh <pilot> cluster fold`.
+5. **Cluster and write (Mac).** `qwen_groups_to_pool.py <pilot> pool_xg qwen_groups_pick_f1 pool_qg`, then
+   `TN_DEFER_FLOOR=1 MIN_WORKERS=1 run_scaled_tasknet.sh <pilot> cluster fold`.
 6. **Check.** `scope_check.py <scope> <final statements> --task-list <tree> --rewrite` runs the same rule on every
    written task statement. A failing statement is rewritten and kept only if the rewrite passes.
 7. **Report.** `list_report.py [--scope <name>] <pilot folder>...` prints tasks, postings by year, the largest task's
@@ -133,6 +133,12 @@ holds 33-36% of mentions at every round, because the work itself is concentrated
 **Small sets.** The reduction and grouping steps ask for 120 neighbours per row and return nothing when a round has
 fewer rows than that. `scoped_build.sh` runs the missing rounds and the grouping with the neighbour count capped at
 rows - 1 (HR Specialists AI list: 246 map rows, 98 by round 3). Sets with more than 120 rows per round are unaffected.
+
+**Floor (owner, 2026-12-16).** Every grouping goes into the clustering call; the 10-posting floor is applied once, at
+the end of the fold stage. Against dropping small groupings first, on the Software Developers AI list (4,000 cleaned
+postings per year) this gave 27 tasks instead of 24, the largest task at 39% of postings instead of 50%, and 1,750
+postings in a task instead of 1,592. On HR Specialists it changed little (10 tasks at 10+ postings, 14 under).
+`FLOOR=10 scoped_build.sh ...` without `TN_DEFER_FLOOR` reproduces the floor-first build.
 
 A list built with no scope skips steps 2 and 6 and is unaffected. `ai_filter.py` is a shim for `scope_filter.py ai`.
 Tests: `python -m pytest -q scoped_list/test_scope.py` (11).

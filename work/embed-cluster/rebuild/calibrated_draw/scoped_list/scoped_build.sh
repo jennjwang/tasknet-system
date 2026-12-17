@@ -12,9 +12,11 @@
 # grouping holds 33-36% at every round) and the deepest round is kept, as in the standard pipeline.
 # The choice is written to <tp>/<pilot>/run/pool_xg/depth_rule.json; qwen_groups_pick/ is a copy of the chosen grouping.
 set -uo pipefail
-S3=/lfs/skampere3/0/jwang400; TP=$S3/tn_reduction/tp; PILOT=$1; OCC=$2; LIMIT=${3:-0.10}; FLOOR=${FLOOR:-10}
-# FLOOR (environment, default 10): a grouping with fewer postings is dropped. FLOOR=1 keeps every grouping (owner,
-# 2026-12-16: "we can drop the floor"); its outputs get the suffix _f1 so the floor-10 outputs are kept.
+S3=/lfs/skampere3/0/jwang400; TP=$S3/tn_reduction/tp; PILOT=$1; OCC=$2; LIMIT=${3:-0.10}; FLOOR=${FLOOR:-1}
+# FLOOR (environment, default 1): a grouping with fewer postings is dropped before clustering. Owner, 2026-12-16:
+# cluster on all groupings and keep the 10-posting floor at the end, so the default keeps every grouping and the
+# floor is applied by the fold stage (TN_DEFER_FLOOR=1 on the Mac side). FLOOR=10 is the earlier floor-first build.
+# Outputs get the suffix _f<FLOOR> unless FLOOR=10.
 SFX=; [ "$FLOOR" = 10 ] || SFX=_f$FLOOR
 S3=/lfs/skampere3/0/jwang400; P=$S3/$PILOT; X=$TP/$PILOT/run/pool_xg
 log(){ echo "[$(date '+%F %T')] $PILOT: $*"; }
