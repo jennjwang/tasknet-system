@@ -22,6 +22,8 @@ text fetch. Prints the head of the balance report when the draw is done.
 | copy the sample into a runner tag's `pull/` | `./calib.sh occ <out> <code> --pull-dir <occ_runs>/<tag>/pull` (refuses to overwrite) |
 | take soc + years from an `occ_runs` tag | `./calib.sh occ --tag <tag>` |
 | phase 2 after phase A (skampere3) | see [Phase 2](#phase-2-after-the-occupation-and-employer-checks) |
+| AI-mentioning postings only (for a separate AI task list) | `./calib.sh pull aiflag <out> <code>` then `./calib.sh draw <out> --ai --n 5000` and `./calib.sh pull bodies <out> --name hc_full_ai` → `hc_full_ai/` |
+| R independent samples of the same design | `./calib.sh draw <out> --reps 100 --force` → `reps_hc_full_<y>.parquet` (sample 0 = the main draw) |
 | uniform vs one-per-employer vs calibrated, R replicates | `./calib.sh replicates <out> --reps 100` → `REPLICATES.md` |
 | unit tests | `./calib.sh test` |
 
@@ -101,6 +103,16 @@ To let the employer check shape the draw, run it on the phase-1 postings first a
 after the draw (relabelling only). A category the checks drain below its target is freed and named in `REFINE.md`; a larger phase 1 fixes it.
 Simulated test (a filter biased against staffing, Texas, no-profile employers): survivors 4.5–5pp off on sector and 3–3.9pp on state → the
 refined 4,000 were 0.1pp (sector) and 0.5pp (state).
+
+## AI task list (`ai_list/`)
+
+A separate AI task list is built from AI-mentioning postings (owner decision 2026-12-16). `calib_pull.py aiflag` flags every distinct text
+whose description has an AI/ML term (keyword screen run on Redivis; Software Developers: 9.9% of 2021 texts, 32.4% of 2026);
+`calib_draw.py --ai` draws from the flagged postings with the same calibration. On skampere3, `ai_list/ai_prep.sh <pilot> <tag> <soc>
+"<title>" <pull> [N=2000]` runs phase A, `calib_refine.py` to N per year and the statement step, then `ai_list/ai_filter.py` keeps only
+AI-worded task statements (rule, no model; 49 of 50 correct on a read of the 8k build). The list build then follows the scaled pipeline
+(`map_api.py` → `run_gpu_prep.sh` → `run_scaled_tasknet.sh`, `TN_PLACE_KEEP_MIN=10`). The screen is for sampling only: prevalence of AI
+tasks is estimated by assigning AI-mentioning postings and scaling by their share of all postings.
 
 ## Configuration
 
