@@ -127,6 +127,12 @@ in the code is specific to AI or to one occupation.
 **Depth rule (declared 2026-12-16).** The grouping is read from the deepest reduction round whose largest grouping holds
 at most 10% of task mentions. Eight general builds sit at 2.9-7.4% at round 4, so the rule changes nothing for them. A
 one-topic list lumps at round 4 (Software Developers AI list: 18.8%) and is read from an earlier round.
+If no round meets the limit, depth is not the cause and the deepest round is kept (HR Specialists AI list: one grouping
+holds 33-36% of mentions at every round, because the work itself is concentrated in sourcing).
+
+**Small sets.** The reduction and grouping steps ask for 120 neighbours per row and return nothing when a round has
+fewer rows than that. `scoped_build.sh` runs the missing rounds and the grouping with the neighbour count capped at
+rows - 1 (HR Specialists AI list: 246 map rows, 98 by round 3). Sets with more than 120 rows per round are unaffected.
 
 A list built with no scope skips steps 2 and 6 and is unaffected. `ai_filter.py` is a shim for `scope_filter.py ai`.
 Tests: `python -m pytest -q scoped_list/test_scope.py` (11).
