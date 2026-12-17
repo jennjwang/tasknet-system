@@ -1,0 +1,7 @@
+{
+ "name": "ai",
+ "label": "AI and machine learning work",
+ "requirement": "The statement must name the AI or machine-learning thing the work is done on or with (for example: AI models, LLMs, AI agents, AI coding assistants, machine-learning pipelines).",
+ "statement_pattern": "(?i)\\bAI\\b|\\bA\\.I\\.|artificial intelligence|machine[- ]learning|\\bML\\b|\\bMLOps\\b|\\bLLMs?\\b|language models?|generative|gen ?ai\\b|\\bprompts?\\b|prompt engineering|copilot|chatgpt|\\bGPT\\b|\\bagentic\\b|ai agents?|neural|deep learning|\\bNLP\\b|computer vision|\\bRAG\\b|retrieval[- ]augmented|fine[- ]tun\\w*(?: \\w+){0,3} (?:models?|llms?)|(?:models?|llms?) fine[- ]tun|embeddings?\\b|vector (?:database|store|search)|predictive models?|train(?:ing)? (?:\\w+ ){0,2}models?|model (?:training|inference|serving|deployment)|inference",
+ "notes": "Statement-level definition of an AI task (owner 2026-12-16). Spot check on sdev_pilot_8000: 49 of 50 matches were about AI. 'fine-tune' needs a model nearby."
+}

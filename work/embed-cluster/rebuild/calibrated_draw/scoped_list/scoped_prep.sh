@@ -1,12 +1,13 @@
 #!/bin/bash
-# ai_prep.sh <pilot> <tag> <soc> "<title>" <pull dir> [N per year, default 2000]      (skampere3)
-# AI task list, GPU-machine half up to the statements: calibrated AI-mentioning draw (calib_draw.py --ai) -> phase A gate (occ runner, cap 1.0:
-# free steps only, incl. the occupation check) -> calib_refine to N/yr -> statement step (vLLM Qwen3-14B) -> ai_filter.py (AI statements only).
+# scoped_prep.sh <pilot> <tag> <soc> "<title>" <pull dir> [N per year, default 2000] [scope, default ai]      (skampere3)
+# Scoped task list (e.g. the AI list), GPU-machine half up to the statements: a calibrated draw of postings that mention the topic
+# (calib_draw.py --ai) -> phase A gate (occ runner, cap 1.0:
+# free steps only, incl. the occupation check) -> calib_refine to N/yr -> statement step (vLLM Qwen3-14B) -> scope_filter.py (in-scope statements only).
 # Steps 1-3 are calib_tools/build_prep.sh's, unchanged; nothing paid runs here. Every step is skipped when its output exists.
 set -uo pipefail
 S3=/lfs/skampere3/0/jwang400; RB=$S3/task_embed/paperpipe/rebuild; O=$RB/occ_runner; HERE=$(cd "$(dirname "$0")" && pwd)
 PY=$S3/task_embed/.venv/bin/python; MPY=$S3/miniconda/bin/python
-PILOT=$1; TAG=$2; SOC=$3; TITLE=$4; PULL=$5; N=${6:-2000}; B=$O/occ/$TAG; P=$S3/$PILOT
+PILOT=$1; TAG=$2; SOC=$3; TITLE=$4; PULL=$5; N=${6:-2000}; SCOPE=${7:-ai}; B=$O/occ/$TAG; P=$S3/$PILOT
 log(){ echo "[$(date '+%F %T')] $PILOT: $*"; }
 mkdir -p $HERE/locks; exec 9>$HERE/locks/$PILOT.lock; flock 9
 if [ ! -s $P/sentences.jsonl ]; then
@@ -33,6 +34,6 @@ if [ ! -s tasks_unfiltered.jsonl ]; then
   mv tasks_unfiltered.tmp.jsonl tasks_unfiltered.jsonl
 fi
 if [ ! -s tasks_all.jsonl ]; then
-  log "AI statement filter"; $MPY $HERE/ai_filter.py tasks_unfiltered.jsonl tasks_all.jsonl --report ai_filter.json || { log "filter failed"; exit 1; }
+  log "scope filter ($SCOPE)"; $MPY $HERE/scope_filter.py $SCOPE tasks_unfiltered.jsonl tasks_all.jsonl --report scope_filter.json || { log "filter failed"; exit 1; }
 fi
-log "AI PREP DONE (statements): $P/tasks_all.jsonl"
+log "PREP DONE (in-scope statements): $P/tasks_all.jsonl"
